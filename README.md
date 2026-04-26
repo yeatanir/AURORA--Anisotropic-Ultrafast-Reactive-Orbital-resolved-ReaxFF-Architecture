@@ -2,7 +2,7 @@
 
 **Anisotropic Ultrafast Reactive Orbital-resolved ReaxFF Architecture**
 
-A hybrid engine that extends the ReaxFF bond-order framework with explicit anisotropic electrons and E(3)-equivariant ML for non-adiabatic dynamics and plasmonics in 2D polar metals.
+A hybrid engine that extends the ReaxFF bond-order framework with explicit anisotropic electrons and E(3)-equivariant ML for non-adiabatic dynamics and plasmonics in 2D metals (example use case).
 
 ---
 
