@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Dict, List, Optional
 
 import torch
@@ -18,10 +19,24 @@ def smooth_cutoff(r: torch.Tensor, r_cut: float) -> torch.Tensor:
 
 
 def project_p(c1: torch.Tensor, r_hat: torch.Tensor) -> torch.Tensor:
+    """Project carrier p-vectors onto pair directions.
+
+    c1:    [Ne, 3]
+    r_hat: [N, Ne, 3] or [Ne, Ne, 3]  (broadcast over atom/carrier axis 0)
+    Returns projection with the leading two axes of r_hat.
+    """
     return (c1[None, :, :] * r_hat).sum(dim=-1)
 
 
 def project_d(C2: torch.Tensor, r_hat: torch.Tensor) -> torch.Tensor:
+    """Project carrier d-tensors onto pair directions as bilinear form r^T C2 r.
+
+    C2:    [Ne, 3, 3]  (symmetric traceless)
+    r_hat: [N, Ne, 3]  (N = number of atoms or other carriers)
+    Returns: [N, Ne]
+    """
+    # D[i,a] = sum_{j,k} r_hat[i,a,j] * C2[a,j,k] * r_hat[i,a,k]
+    # Equivalent via einsum with index e as second spatial dim.
     return torch.einsum("iaj,aej,iae->ia", r_hat, C2, r_hat)
 
 
@@ -32,7 +47,13 @@ class AuroraOverlap(nn.Module):
                  r_cut_ne: float = 6.0,
                  kappa_owner: float = 1.0,
                  s_core_default: float = 0.35,
-                 device: Optional[torch.device | str] = None):
+                 device: Optional[torch.device | str] = None,
+                 core_widths=None):
+        """
+        core_widths: optional AuroraCoreWidths instance shared with AuroraCoulomb.
+            When provided, raw_s_core is NOT created here; s_core is read from
+            core_widths.  Only one raw_s_core will appear in the model state dict.
+        """
         super().__init__()
         device = torch.device(device) if device is not None else None
         self.elements = list(elements)
@@ -43,8 +64,13 @@ class AuroraOverlap(nn.Module):
         if device is not None:
             kwargs["device"] = device
         self.raw_kappa_owner = nn.Parameter(inv_softplus(torch.tensor(kappa_owner, **kwargs)))
-        self.raw_s_core = nn.Parameter(inv_softplus(torch.full((n,), s_core_default, **kwargs)))
+        # Create own raw_s_core only when no shared core_widths is provided.
+        if core_widths is None:
+            self.raw_s_core = nn.Parameter(inv_softplus(torch.full((n,), s_core_default, **kwargs)))
         self.raw_B_ne = nn.Parameter(inv_softplus(torch.full((n,), 0.2, **kwargs)))
+        # Bypass nn.Module.__setattr__ so this reference is NOT registered as a
+        # child module and does not appear in this module's state_dict.
+        object.__setattr__(self, '_ext_core_widths', core_widths)
 
         self.b_s = nn.Parameter(torch.tensor(0.2, **kwargs))
         self.b_p = nn.Parameter(torch.tensor(0.2, **kwargs))
@@ -70,6 +96,8 @@ class AuroraOverlap(nn.Module):
 
     @property
     def s_core(self) -> torch.Tensor:
+        if self._ext_core_widths is not None:
+            return self._ext_core_widths.s_core
         return F.softplus(self.raw_s_core) + 1e-4
 
     @property
@@ -124,6 +152,12 @@ class AuroraOverlap(nn.Module):
             }
 
         if spin is None:
+            warnings.warn(
+                "AuroraOverlap.forward received spin=None; falling back to index-based "
+                "spin assignment which is not physically meaningful. "
+                "Pass model.active.spin for correct same-spin/opposite-spin exchange.",
+                stacklevel=2,
+            )
             spin = torch.arange(Ne, device=x.device) % 2
 
         E_exchange = zero
@@ -154,7 +188,8 @@ class AuroraOverlap(nn.Module):
 
         diff_ne, r_ne = pairwise_vectors(R, x)
         r_hat_ne = diff_ne / r_ne[..., None].clamp(min=1e-8)
-        denom_ne = s[None, :].pow(2) + self.s_core.to(R.device, R.dtype)[:, None].pow(2)
+        s_core = self.s_core.to(R.device, R.dtype)
+        denom_ne = s[None, :].pow(2) + s_core[:, None].pow(2)
         S_ne = torch.exp(-r_ne.pow(2) / denom_ne.clamp(min=1e-8)) * smooth_cutoff(r_ne, self.r_cut_ne)
         P_ne = project_p(c1, r_hat_ne)
         D_ne = project_d(C2, r_hat_ne)

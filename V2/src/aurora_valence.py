@@ -9,9 +9,11 @@ import torch.nn as nn
 
 
 class AuroraValenceCorrection(nn.Module):
+    _lambda_warned: bool = False
+
     def __init__(self,
                  elements: List[str],
-                 lambda_default: float = 0.05,
+                 lambda_default: float = 0.0,
                  k_val: float = 0.1,
                  device: Optional[torch.device | str] = None):
         super().__init__()
@@ -24,6 +26,12 @@ class AuroraValenceCorrection(nn.Module):
         self.k_val = nn.Parameter(torch.tensor(k_val, **kwargs))
 
     def forward(self, q: torch.Tensor, ownership: torch.Tensor) -> Dict[str, torch.Tensor]:
+        if not AuroraValenceCorrection._lambda_warned and bool((self.lambda_Z != 0).any()):
+            print(
+                "WARNING: valence coupling is active (lambda_Z != 0). "
+                "Ensure ovcor coupling has been validated before enabling."
+            )
+            AuroraValenceCorrection._lambda_warned = True
         if ownership.numel() == 0:
             zero = q.sum() * 0.0 if q.numel() else self.k_val * 0.0
             return {"valence_shift": torch.empty((ownership.shape[0],), dtype=ownership.dtype, device=ownership.device), "E_valence_corr": zero}

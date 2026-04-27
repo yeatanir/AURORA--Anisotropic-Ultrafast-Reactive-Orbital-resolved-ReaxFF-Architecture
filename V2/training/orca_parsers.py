@@ -13,10 +13,18 @@ BOHR_TO_ANG = 0.529177210903
 
 
 def parse_engrad(path):
+    """Parse an ORCA .engrad file.
+
+    Returns energy, forces, and optionally coordinates embedded in the file.
+    ORCA writes Cartesian coordinates (Bohr) in the last section of .engrad.
+    For gradient single-point jobs, the engrad geometry IS the job geometry.
+    For optimization jobs, this may differ from the last written .xyz.
+    """
     text = Path(path).read_text().splitlines()
     natoms = None
     energy = None
     gradients: list[float] = []
+    coords_bohr: list[list[float]] = []
 
     i = 0
     while i < len(text):
@@ -49,16 +57,35 @@ def parse_engrad(path):
                     pass
                 j += 1
             gradients = vals
+        elif "current coordinates" in line or ("atomic numbers" in line and "coordinates" in line):
+            # Section: "# The atomic numbers and current coordinates in Bohr"
+            # Each row: atomic_number x y z
+            if natoms is not None:
+                rows = []
+                j = i + 1
+                while j < len(text) and len(rows) < natoms:
+                    parts = text[j].strip().split()
+                    if len(parts) >= 4:
+                        try:
+                            rows.append([float(parts[1]), float(parts[2]), float(parts[3])])
+                        except ValueError:
+                            pass
+                    j += 1
+                if len(rows) == natoms:
+                    coords_bohr = rows
         i += 1
 
     if natoms is None or energy is None or len(gradients) != 3 * natoms:
         raise ValueError(f"could not parse ORCA engrad file: {path}")
 
     grad_h_bohr = np.array(gradients, dtype=float).reshape(natoms, 3)
-    return {
+    result = {
         "E_kcal": float(energy * HARTREE_TO_KCAL),
         "F_kcal_A": -grad_h_bohr * HARTREE_TO_KCAL / BOHR_TO_ANG,
     }
+    if coords_bohr:
+        result["coords_ang"] = np.array(coords_bohr, dtype=float) * BOHR_TO_ANG
+    return result
 
 
 def read_xyz(path):
@@ -109,7 +136,18 @@ def parse_job_id(path):
     return {"id": name, "element": m.group("element"), "n": int(m.group("n")), "family": m.group("family")}
 
 
-def find_geometry(job_dir: Path):
+def find_geometry(job_dir: Path, engrad_coords_ang=None):
+    """Return (atoms, coords_ang) for a job directory.
+
+    Priority:
+      1. Coordinates embedded in the .engrad file (same geometry as the gradient).
+      2. A .xyz file in the directory.
+      3. The * xyz block in job.inp.
+    """
+    if engrad_coords_ang is not None:
+        # atoms list still comes from the input file; coords from engrad
+        atoms, _ = parse_xyz_from_input(job_dir / "job.inp")
+        return atoms, engrad_coords_ang
     xyzs = sorted(job_dir.glob("*.xyz"))
     if xyzs:
         return read_xyz(xyzs[0])
@@ -127,9 +165,9 @@ def parse_orca_job(job_dir: Path):
     if not inp.exists() or not engrad.exists():
         return None
 
-    atoms, coords = find_geometry(job_dir)
     charge, mult = parse_charge_mult_from_input(inp)
     parsed = parse_engrad(engrad)
+    atoms, coords = find_geometry(job_dir, engrad_coords_ang=parsed.get("coords_ang"))
     meta = parse_job_id(job_dir)
     item = {
         **meta,

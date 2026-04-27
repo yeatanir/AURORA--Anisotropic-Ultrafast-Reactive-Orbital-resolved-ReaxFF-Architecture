@@ -71,7 +71,8 @@ class AuroraConstraints(nn.Module):
                  C2_raw_ref: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
         zero = R.sum() * 0.0
         if x.shape[0] == 0:
-            return {"E_s": zero, "E_c": zero, "E_loc": zero, "E_constraints": zero}
+            return {"E_s": zero, "E_c": zero, "E_loc": zero,
+                    "E_forbidden_l": zero, "E_mobile_lock": zero, "E_constraints": zero}
         E_s = self.k_s * (s - s0).pow(2).sum()
         E_c = (
             self.k0 * (c0 - 1.0).pow(2).sum()

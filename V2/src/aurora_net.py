@@ -6,10 +6,11 @@ from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from aurora_active_space import AuroraActiveSpace, CarrierInitialization
 from aurora_constraints import AuroraConstraints
-from aurora_coulomb import AuroraCoulomb
+from aurora_coulomb import AuroraCoulomb, inv_softplus
 from aurora_overlap import AuroraOverlap
 from aurora_valence import AuroraValenceCorrection
 
@@ -20,6 +21,27 @@ def tensor_breakdown_to_float(breakdown: Dict[str, torch.Tensor]) -> Dict[str, f
         if torch.is_tensor(v) and v.ndim == 0:
             out[k] = float(v.detach().cpu())
     return out
+
+
+class AuroraCoreWidths(nn.Module):
+    """Shared electron-nucleus Gaussian core widths, [n_sites].
+
+    Instantiated once in AuroraNet and passed to both AuroraCoulomb and
+    AuroraOverlap so that a single raw_s_core parameter appears in the model
+    state dict rather than two independent copies.
+    """
+
+    def __init__(self, n_sites: int, init: float = 0.35,
+                 device=None, dtype=torch.float32):
+        super().__init__()
+        x = torch.full((n_sites,), float(init), dtype=dtype)
+        if device is not None:
+            x = x.to(device)
+        self.raw_s_core = nn.Parameter(inv_softplus(x))
+
+    @property
+    def s_core(self) -> torch.Tensor:
+        return F.softplus(self.raw_s_core) + 1e-4
 
 
 class ZeroHost(nn.Module):
@@ -39,6 +61,7 @@ class ZeroHost(nn.Module):
             "bo_mask": torch.zeros((R.shape[0], R.shape[0]), dtype=torch.bool, device=R.device),
             "abo": torch.zeros((R.shape[0],), dtype=R.dtype, device=R.device),
             "vlp": torch.zeros((R.shape[0],), dtype=R.dtype, device=R.device),
+            "active_terms": {"ovcor": False, "vdw": False},
         }
 
 
@@ -55,8 +78,10 @@ class AuroraNet(nn.Module):
         self.register_buffer("Z_coul", carrier_init.Z_coul.clone())
         self.host = host if host is not None else ZeroHost()
         device = carrier_init.Z_coul.device
-        self.coulomb = AuroraCoulomb(elements, device=device)
-        self.overlap = AuroraOverlap(elements, device=device)
+        n_sites = len(elements)
+        self.core_widths = AuroraCoreWidths(n_sites, device=device)
+        self.coulomb = AuroraCoulomb(elements, device=device, core_widths=self.core_widths)
+        self.overlap = AuroraOverlap(elements, device=device, core_widths=self.core_widths)
         self.constraints = AuroraConstraints(elements, device=device)
         self.valence = AuroraValenceCorrection(elements, device=device)
         self.strict_neutrality = bool(strict_neutrality)
@@ -65,7 +90,12 @@ class AuroraNet(nn.Module):
     def explicit_charge(self) -> torch.Tensor:
         return self.Z_coul.sum() + self.active.q.sum()
 
-    def check_charge_policy(self):
+    def validate_charge_policy(self) -> float:
+        """Check explicit-carrier charge neutrality. Raises on policy violation.
+
+        Call this after model construction and at the start of MD/training
+        scripts.  Do NOT call inside forward() — it performs a device sync.
+        """
         qtot = float(self.explicit_charge().detach().cpu())
         if self.strict_neutrality and abs(qtot) > 1e-6:
             raise ValueError(f"explicit carrier subsystem is not neutral: Q={qtot:.8g}")
@@ -73,13 +103,15 @@ class AuroraNet(nn.Module):
             raise ValueError(f"explicit carrier subsystem has net charge Q={qtot:.8g}; pass --allow-net-charge")
         return qtot
 
+    # Keep old name as alias so existing callers (run_aurora_md.py) don't break.
+    check_charge_policy = validate_charge_policy
+
     def forward(self, R: torch.Tensor, debug: bool = False):
-        self.check_charge_policy()
         active = self.active
         s = active.s
         c1 = active.c1_effective
         C2 = active.C2
-        overlap_info = self.overlap(R, active.x, s, active.c0, c1, C2)
+        overlap_info = self.overlap(R, active.x, s, active.c0, c1, C2, spin=active.spin)
         w = overlap_info["ownership"]
         val_info = self.valence(active.q, w)
         E_host, host_info = self.host.forward_lite(R, valence_shift=val_info["valence_shift"], debug=debug)

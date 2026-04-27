@@ -1,6 +1,6 @@
-"""Compatibility wrapper for the ReaxFF-lite host."""
+"""Compatibility alias for the ReaxFF-lite host."""
 
-from aurora_host_lattice import AuroraHostLattice
+from ReaxFF_lite import AuroraHostLattice  # noqa: F401
 
 
 ReaxFFLiteHost = AuroraHostLattice

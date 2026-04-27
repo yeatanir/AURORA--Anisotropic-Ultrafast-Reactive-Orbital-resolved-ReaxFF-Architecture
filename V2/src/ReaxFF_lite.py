@@ -1,29 +1,27 @@
 """
-aurora_host_lattice.py — AURORA Component 2: Topology-only ReaxFF Host Lattice
-═══════════════════════════════════════════════════════════════════════════════
-Stripped ReaxFF engine.  Handles only covalent bond topology:
+ReaxFF_lite.py — AURORA Component 2: ReaxFF-lite Host Lattice
+═════════════════════════════════════════════════════════════
+Reactive bond-order host that computes nuclear topology energetics.
 
-  E_host = E_bond + E_angle + E_torsion
+Active host energy
+──────────────────
+  E_host = E_bond + E_lp + E_ovcor + E_angle + E_torsion + E_vdW
 
-All non-bonded physics (vdW, Coulomb, charge equilibration) is now owned by
-the global electron pool modules (AuroraCoulomb, AuroraPauliBase, etc.).
-This preserves the reactive bond-order framework while removing the double-
-counting risk that arises when explicit electrons also carry electrostatics.
+  E_bond   — σ/π/π₂ Morse bond energy         (covbon,  poten.f L488)
+  E_lp     — lone-pair stabilization penalty   (lp_proxy proxy term)
+  E_ovcor  — over/under-coordination penalty   (softplus-smoothed)
+  E_angle  — valence angle + E_pen + E_coa     (valang,  poten.f L1288)
+  E_torsion— 3-term cosine torsion             (torsion, poten.f L1680)
+  E_vdW    — Lennard-Jones with taper          (nonbon analogue)
 
-Subroutines retained from poten.f (van Duin, Caltech 2001–2010)
-────────────────────────────────────────────────────────────────
-  srtbon1 (reac.f  L4902)  — raw bond orders from distances
-  covbon  (poten.f L488)   — E_bond  (σ Morse + π/π₂ linear)
-  valang  (poten.f L1288)  — E_angle + E_pen + E_coa
-  torsion (poten.f L1680)  — E_torsion (3-term cosine + BO damping)
+  Both E_ovcor and E_vdW can be disabled via constructor flags
+  enable_ovcor / enable_vdw if needed for testing or phased training.
 
-Removed vs. full host_lattice.py
-─────────────────────────────────
+Disabled vs. full ReaxFF
+────────────────────────
   ✗ boncor      — ovc/v13cor correction (both False for metals)
-  ✗ lonpar      — lone-pair energy (no π lone-pair bookkeeping needed)
-  ✗ ovcor       — over/under-coordination penalty
-  ✗ nonbonnoinS — vdW + Coulomb (handled by AuroraCoulomb)
   ✗ charges     — EEM / ACKS2 (handled by AuroraCoulomb fixed-Z)
+  ✗ ReaxFF Coulomb — owned by AuroraCoulomb shielded Coulomb
 
 Memory note
 ───────────
@@ -70,12 +68,16 @@ class AuroraHostLattice(nn.Module):
                  has_pi2_map: torch.Tensor,
                  r_cut_bo:    float = 5.0,
                  device:      str   = 'cpu',
-                 element_symbols: list[str] | None = None):
+                 element_symbols: list[str] | None = None,
+                 enable_ovcor: bool = True,
+                 enable_vdw:   bool = True):
         super().__init__()
 
         self.n_elem   = n_elem
         self.r_cut_bo = r_cut_bo
         self.element_symbols = list(element_symbols) if element_symbols is not None else None
+        self.enable_ovcor = bool(enable_ovcor)
+        self.enable_vdw   = bool(enable_vdw)
 
         N  = atom_types.shape[0]
         ne = n_elem
@@ -517,11 +519,24 @@ class AuroraHostLattice(nn.Module):
         abo = bo_full.sum(dim=1)
         valence_shift_t = None if valence_shift is None else valence_shift.to(dtype=R.dtype, device=R.device)
 
+        zero = R.sum() * 0.0
         E_bond = self._bond_energy(bo_s, bo_p, bo_p2, bo_mask)
         E_ang  = self._angle_energy(R, bo_full, bo_p, bo_p2, abo, bo_mask)
         E_tor  = self._torsion_energy(R, bo_full, bo_p, bo_p2, bo_mask)
-        E_lp, E_ovcor, val_eff, lp_proxy = self._lp_ovun_energy(bo_p, bo_p2, abo, valence_shift_t)
-        E_vdW = self._vdw_energy(D)
+
+        if self.enable_ovcor:
+            E_lp, E_ovcor, val_eff, lp_proxy = self._lp_ovun_energy(bo_p, bo_p2, abo, valence_shift_t)
+        else:
+            E_lp   = zero
+            E_ovcor = zero
+            val_eff  = self.aval[self.atom_types]
+            lp_proxy = torch.zeros_like(abo)
+
+        if self.enable_vdw:
+            E_vdW = self._vdw_energy(D)
+        else:
+            E_vdW = zero
+
         E_host = E_bond + E_lp + E_ovcor + E_ang + E_tor + E_vdW
 
         host_info = {
@@ -539,6 +554,7 @@ class AuroraHostLattice(nn.Module):
             "E_angle": E_ang,
             "E_torsion": E_tor,
             "E_vdW": E_vdW,
+            "active_terms": {"ovcor": self.enable_ovcor, "vdw": self.enable_vdw},
         }
         return E_host, host_info
 

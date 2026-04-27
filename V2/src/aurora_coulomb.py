@@ -36,7 +36,13 @@ class AuroraCoulomb(nn.Module):
                  wall_A_default: float = 150.0,
                  wall_B_default: float = 3.0,
                  s_core_default: float = 0.35,
-                 device: Optional[torch.device | str] = None):
+                 device: Optional[torch.device | str] = None,
+                 core_widths=None):
+        """
+        core_widths: optional AuroraCoreWidths instance shared with AuroraOverlap.
+            When provided, raw_s_core is NOT created here; s_core is read from
+            core_widths.  Only one raw_s_core will appear in the model state dict.
+        """
         super().__init__()
         device = torch.device(device) if device is not None else None
         self.elements = list(elements)
@@ -49,7 +55,12 @@ class AuroraCoulomb(nn.Module):
         self.raw_gamma_ee = nn.Parameter(inv_softplus(torch.tensor(gamma_ee, **kwargs)))
         self.raw_wall_A = nn.Parameter(inv_softplus(torch.full((n,), wall_A_default, **kwargs)))
         self.raw_wall_B = nn.Parameter(inv_softplus(torch.full((n,), wall_B_default, **kwargs)))
-        self.raw_s_core = nn.Parameter(inv_softplus(torch.full((n,), s_core_default, **kwargs)))
+        # Create own raw_s_core only when no shared core_widths is provided.
+        if core_widths is None:
+            self.raw_s_core = nn.Parameter(inv_softplus(torch.full((n,), s_core_default, **kwargs)))
+        # Bypass nn.Module.__setattr__ so this reference is NOT registered as a
+        # child module and does not appear in this module's state_dict.
+        object.__setattr__(self, '_ext_core_widths', core_widths)
 
     @property
     def gamma_ne(self) -> torch.Tensor:
@@ -69,6 +80,8 @@ class AuroraCoulomb(nn.Module):
 
     @property
     def s_core(self) -> torch.Tensor:
+        if self._ext_core_widths is not None:
+            return self._ext_core_widths.s_core
         return F.softplus(self.raw_s_core) + 1e-4
 
     def forward(self,
@@ -92,7 +105,8 @@ class AuroraCoulomb(nn.Module):
         if Ne > 0 and N > 0:
             _, r_ne = pairwise_vectors(R, x)
             E_Ne = K_COULOMB * (Z_coul[:, None] * q[None, :] / shielded_radius(r_ne, self.gamma_ne)).sum()
-            denom = s[None, :].pow(2) + self.s_core.to(R.device, R.dtype)[:, None].pow(2)
+            s_core = self.s_core.to(R.device, R.dtype)
+            denom = s[None, :].pow(2) + s_core[:, None].pow(2)
             wall = self.wall_A.to(R.device, R.dtype)[:, None] * torch.exp(
                 -self.wall_B.to(R.device, R.dtype)[:, None] * r_ne.pow(2) / denom.clamp(min=1e-8)
             )

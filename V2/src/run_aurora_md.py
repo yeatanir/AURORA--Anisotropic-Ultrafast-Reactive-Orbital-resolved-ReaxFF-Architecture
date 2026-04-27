@@ -11,7 +11,7 @@ import torch
 
 from aurora_active_space import default_device, initialize_carriers
 from aurora_dynamics import make_dynamics_state, minimize_electrons_lbfgs, minimize_fire, run
-from aurora_host_lattice import AuroraHostLattice
+from ReaxFF_lite import AuroraHostLattice
 from aurora_io import AuroraIO
 from aurora_net import AuroraNet, tensor_breakdown_to_float
 

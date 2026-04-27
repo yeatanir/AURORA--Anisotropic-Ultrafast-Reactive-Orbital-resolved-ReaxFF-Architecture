@@ -20,6 +20,7 @@ class CarrierInitialization:
     lmax: torch.Tensor
     loc: torch.Tensor
     mobile: torch.Tensor
+    spin: torch.Tensor   # [Ne] — values +1 or -1; physically assigned, not index-generated
     names: List[str]
     metadata: List[Dict[str, Any]]
 
@@ -36,7 +37,7 @@ def _as_tensor(values, *, dtype, device):
     return torch.tensor(values, dtype=dtype, device=device)
 
 
-def _append_carrier(rows, owner, name, charge, s0, lmax, loc, mobile, pos):
+def _append_carrier(rows, owner, name, charge, s0, lmax, loc, mobile, pos, spin):
     rows.append({
         "owner_atom": int(owner),
         "name": str(name),
@@ -46,6 +47,7 @@ def _append_carrier(rows, owner, name, charge, s0, lmax, loc, mobile, pos):
         "loc": float(loc),
         "mobile": bool(mobile),
         "x0": pos,
+        "spin": int(spin),
     })
 
 
@@ -62,7 +64,8 @@ def initialize_carriers(
 
     The default policy does not create full valence carriers for ordinary
     covalent elements.  `Z_coul` is the effective core charge for the explicit
-    carrier subsystem, not the atomic number.
+    carrier subsystem, not the atomic number.  Each carrier receives a physical
+    spin label (+1 or -1) based on its role, not its index in the list.
     """
     if mode not in {"auto-mobile", "metal-explicit", "custom-json", "full-valence-debug"}:
         raise ValueError(f"unknown carrier mode: {mode}")
@@ -87,6 +90,14 @@ def initialize_carriers(
     def jitter(scale: float):
         return torch.randn((3,), generator=gen, dtype=dtype).to(device) * scale
 
+    # Global alternating spin counter for conduction / mobile carriers.
+    spin_state = [0]
+
+    def alt_spin() -> int:
+        s = 1 if spin_state[0] % 2 == 0 else -1
+        spin_state[0] += 1
+        return s
+
     if mode == "custom-json":
         z_map = cfg.get("Z_coul", {})
         for i, el in enumerate(elements):
@@ -99,10 +110,12 @@ def initialize_carriers(
                 pos = R[owner] + jitter(float(c.get("jitter", 0.05)))
             else:
                 pos = R.mean(dim=0) + jitter(float(c.get("jitter", 0.5)))
+            raw_spin = c.get("spin", None)
+            sp = int(raw_spin) if raw_spin is not None else alt_spin()
             _append_carrier(
                 rows, owner, c.get("name", "custom"), c.get("charge", -1.0),
                 c.get("s0", 1.0), c.get("lmax", 0), c.get("loc", 0.1),
-                c.get("mobile", True), pos,
+                c.get("mobile", True), pos, spin=sp,
             )
     else:
         for i, el in enumerate(elements):
@@ -110,30 +123,39 @@ def initialize_carriers(
             if mode == "auto-mobile":
                 if key in {"Au", "Ag"}:
                     Z[i] = 1.0
-                    _append_carrier(rows, i, "conduction", -1.0, 2.2, 1, 0.02, True, R[i] + jitter(0.15))
+                    _append_carrier(rows, i, "conduction", -1.0, 2.2, 1, 0.02, True,
+                                    R[i] + jitter(0.15), spin=alt_spin())
                 elif key == "Li":
                     Z[i] = 1.0
-                    _append_carrier(rows, i, "donor", -1.0, 1.8, 0, 0.04, True, R[i] + jitter(0.12))
+                    _append_carrier(rows, i, "donor", -1.0, 1.8, 0, 0.04, True,
+                                    R[i] + jitter(0.12), spin=alt_spin())
                 elif key in {"Li+"}:
                     Z[i] = 1.0
             elif mode == "metal-explicit":
                 if key in {"Au", "Ag"}:
                     Z[i] = 11.0
-                    _append_carrier(rows, i, "d_band_1", -5.0, 0.55, 2, 2.0, False, R[i] + jitter(0.03))
-                    _append_carrier(rows, i, "d_band_2", -5.0, 0.55, 2, 2.0, False, R[i] + jitter(0.03))
-                    _append_carrier(rows, i, "conduction", -1.0, 2.2, 1, 0.02, True, R[i] + jitter(0.15))
+                    # d_band_1 always spin-up, d_band_2 always spin-down per atom.
+                    _append_carrier(rows, i, "d_band_1", -5.0, 0.55, 2, 2.0, False,
+                                    R[i] + jitter(0.03), spin=1)
+                    _append_carrier(rows, i, "d_band_2", -5.0, 0.55, 2, 2.0, False,
+                                    R[i] + jitter(0.03), spin=-1)
+                    _append_carrier(rows, i, "conduction", -1.0, 2.2, 1, 0.02, True,
+                                    R[i] + jitter(0.15), spin=alt_spin())
             elif mode == "full-valence-debug":
                 valence = {"H": 1, "C": 4, "N": 5, "O": 6, "F": 7, "Si": 4, "Au": 11, "Ag": 11, "Li": 1}
                 n = valence.get(key, 0)
                 Z[i] = float(n)
                 for j in range(n):
-                    _append_carrier(rows, i, f"debug_valence_{j+1}", -1.0, 0.9, 0, 0.5, False, R[i] + jitter(0.05))
+                    _append_carrier(rows, i, f"debug_valence_{j+1}", -1.0, 0.9, 0, 0.5, False,
+                                    R[i] + jitter(0.05), spin=alt_spin())
 
     center = R.mean(dim=0)
     for j in range(int(injected_electrons)):
-        _append_carrier(rows, -1, f"injected_electron_{j+1}", -1.0, 2.5, 1, 0.0, True, center + jitter(0.5))
+        _append_carrier(rows, -1, f"injected_electron_{j+1}", -1.0, 2.5, 1, 0.0, True,
+                        center + jitter(0.5), spin=alt_spin())
     for j in range(int(injected_holes)):
-        _append_carrier(rows, -1, f"injected_hole_{j+1}", +1.0, 2.5, 1, 0.0, True, center + jitter(0.5))
+        _append_carrier(rows, -1, f"injected_hole_{j+1}", +1.0, 2.5, 1, 0.0, True,
+                        center + jitter(0.5), spin=alt_spin())
 
     if rows:
         x0 = torch.stack([r["x0"] for r in rows], dim=0)
@@ -143,6 +165,11 @@ def initialize_carriers(
         lmax = _as_tensor([r["lmax"] for r in rows], dtype=torch.long, device=device)
         loc = _as_tensor([r["loc"] for r in rows], dtype=dtype, device=device)
         mobile = _as_tensor([r["mobile"] for r in rows], dtype=torch.bool, device=device)
+        spin_vals = [r["spin"] for r in rows]
+        for sv in spin_vals:
+            if sv not in (1, -1):
+                raise ValueError(f"spin must be +1 or -1, got {sv}")
+        spin = _as_tensor(spin_vals, dtype=torch.long, device=device)
         names = [r["name"] for r in rows]
     else:
         x0 = torch.empty((0, 3), dtype=dtype, device=device)
@@ -152,9 +179,10 @@ def initialize_carriers(
         lmax = torch.empty((0,), dtype=torch.long, device=device)
         loc = torch.empty((0,), dtype=dtype, device=device)
         mobile = torch.empty((0,), dtype=torch.bool, device=device)
+        spin = torch.empty((0,), dtype=torch.long, device=device)
         names = []
 
-    return CarrierInitialization(x0, q, s0, Z, owner, lmax, loc, mobile, names, rows)
+    return CarrierInitialization(x0, q, s0, Z, owner, lmax, loc, mobile, spin, names, rows)
 
 
 class AuroraActiveSpace(nn.Module):
@@ -181,6 +209,7 @@ class AuroraActiveSpace(nn.Module):
         self.register_buffer("lmax", init.lmax.clone())
         self.register_buffer("loc", init.loc.clone())
         self.register_buffer("mobile", init.mobile.clone())
+        self.register_buffer("spin", init.spin.clone())
         self.names = list(init.names)
         self.metadata = list(init.metadata)
 
