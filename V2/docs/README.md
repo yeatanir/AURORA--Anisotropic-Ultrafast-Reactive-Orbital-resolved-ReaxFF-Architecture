@@ -22,6 +22,56 @@ This repository contains a first working implementation pass:
 
 Important limitation: the host parameters are conservative active fallbacks. Lone-pair, over/undercoordination, and vdW stabilizers are no longer silent zeros, and valence shifts enter the over/undercoordination channel, but this is still not a substitute for loading calibrated ReaxFF parameter files for production chemistry.
 
+## Map
+
+If you are opening this directory for the first time, start here:
+
+```text
+V2/
+├── README.md
+│   Short landing page that points to this full README.
+├── docs/
+│   Design notes, implementation specs, and training plans.
+├── src/
+│   AURORA implementation code and the MD/smoke-test runner.
+├── data/
+│   Input/reference data area. ORCA calculation trees live in data/orca/.
+├── training/
+│   ORCA parsers, trainset builders, trainer scripts, and prepared trainsets.
+└── results/
+    Generated trajectories, logs, checkpoints, reports, and plots.
+```
+
+Main entry points:
+
+| Task | Start here |
+|---|---|
+| Understand the current implementation | `docs/README.md` and `docs/AURORA_Codex_Implementation_Spec.md` |
+| Understand the Au/Ag DFT training campaign | `docs/AURORA_AuAg_DFT_Training_Plan.md` |
+| Run smoke tests or MD | `src/run_aurora_md.py` |
+| Inspect the total AURORA energy model | `src/aurora_net.py` |
+| Inspect carrier policy/state | `src/aurora_active_space.py` |
+| Inspect Coulomb/overlap terms | `src/aurora_coulomb.py`, `src/aurora_overlap.py` |
+| Generate ORCA jobs | `data/orca/generate_orca_auag_clusters.py` |
+| Parse ORCA outputs into a trainset | `training/build_trainset_from_orca.py` |
+| Train on parsed Au/Ag data | `training/train_aurora_clusters.py` |
+
+Typical workflows:
+
+```text
+Smoke test:
+  src/run_aurora_md.py
+
+MD from BGF:
+  src/run_aurora_md.py -> results/
+
+Au/Ag DFT data:
+  data/orca/generate_orca_auag_clusters.py -> ORCA -> training/build_trainset_from_orca.py
+
+Au/Ag training:
+  training/train_aurora_clusters.py -> results/auag_training/
+```
+
 ## Requirements
 
 - Python 3.10+
