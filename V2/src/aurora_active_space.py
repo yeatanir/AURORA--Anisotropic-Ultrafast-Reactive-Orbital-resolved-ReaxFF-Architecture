@@ -59,6 +59,7 @@ def initialize_carriers(
     injected_electrons: int = 0,
     injected_holes: int = 0,
     seed: int = 17,
+    deterministic: bool = False,
 ) -> CarrierInitialization:
     """Build explicit carriers and Coulomb core charges from policy metadata.
 
@@ -88,6 +89,8 @@ def initialize_carriers(
             cfg = dict(config)
 
     def jitter(scale: float):
+        if deterministic:
+            return torch.zeros((3,), dtype=dtype, device=device)
         return torch.randn((3,), generator=gen, dtype=dtype).to(device) * scale
 
     # Global alternating spin counter for conduction / mobile carriers.
@@ -151,11 +154,15 @@ def initialize_carriers(
 
     center = R.mean(dim=0)
     for j in range(int(injected_electrons)):
+        # In deterministic mode, place at exact midpoint with no jitter so symmetric
+        # molecules (Ag2, Au2) start with a fully symmetric carrier distribution.
+        pos = center if deterministic else center + jitter(0.5)
         _append_carrier(rows, -1, f"injected_electron_{j+1}", -1.0, 2.5, 1, 0.0, True,
-                        center + jitter(0.5), spin=alt_spin())
+                        pos, spin=alt_spin())
     for j in range(int(injected_holes)):
+        pos = center if deterministic else center + jitter(0.5)
         _append_carrier(rows, -1, f"injected_hole_{j+1}", +1.0, 2.5, 1, 0.0, True,
-                        center + jitter(0.5), spin=alt_spin())
+                        pos, spin=alt_spin())
 
     if rows:
         x0 = torch.stack([r["x0"] for r in rows], dim=0)

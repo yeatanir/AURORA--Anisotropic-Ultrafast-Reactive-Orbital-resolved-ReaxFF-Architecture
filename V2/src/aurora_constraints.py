@@ -20,7 +20,13 @@ class AuroraConstraints(nn.Module):
                  k1: float = 0.2,
                  k2: float = 0.2,
                  k_loc_default: float = 0.0,
+                 C_kin: float = 14.394,
                  device: Optional[torch.device | str] = None):
+        """
+        C_kin: kinetic pressure coefficient (kcal·Å²/mol).  Default 14.394 matches
+               the eFF kinetic energy scale ħ²/(2mₑ) in kcal/mol when s is in Å.
+               Frozen initially (register_buffer); unfreeze only after wall is stable.
+        """
         super().__init__()
         device = torch.device(device) if device is not None else None
         self.elements = list(elements)
@@ -32,6 +38,8 @@ class AuroraConstraints(nn.Module):
         self.raw_k1 = nn.Parameter(inv_softplus(torch.tensor(k1, **kwargs)))
         self.raw_k2 = nn.Parameter(inv_softplus(torch.tensor(k2, **kwargs)))
         self.register_buffer("k_loc_Z", torch.full((len(elements),), k_loc_default, **kwargs))
+        # Kinetic pressure: frozen at physical eFF value until wall is validated.
+        self.register_buffer("C_kin", torch.tensor(C_kin, **kwargs))
 
     @property
     def k_s(self) -> torch.Tensor:
@@ -56,10 +64,11 @@ class AuroraConstraints(nn.Module):
                 s0: torch.Tensor,
                 c0: torch.Tensor,
                 c1: torch.Tensor,
-                 C2: torch.Tensor,
-                 ownership: torch.Tensor,
-                 loc: torch.Tensor,
-                 raw_c1: Optional[torch.Tensor] = None,
+                C2: torch.Tensor,
+                ownership: torch.Tensor,
+                loc: torch.Tensor,
+                q: Optional[torch.Tensor] = None,
+                raw_c1: Optional[torch.Tensor] = None,
                  raw_C2: Optional[torch.Tensor] = None,
                  lmax: Optional[torch.Tensor] = None,
                  mobile: Optional[torch.Tensor] = None,
@@ -71,8 +80,14 @@ class AuroraConstraints(nn.Module):
                  C2_raw_ref: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
         zero = R.sum() * 0.0
         if x.shape[0] == 0:
-            return {"E_s": zero, "E_c": zero, "E_loc": zero,
+            return {"E_s": zero, "E_c": zero, "E_loc": zero, "E_kin_width": zero,
                     "E_forbidden_l": zero, "E_mobile_lock": zero, "E_constraints": zero}
+        # Width kinetic pressure: E = C_kin * q² / s²  (eFF kinetic energy scale).
+        # Penalizes narrow carriers; provides a hard floor against collapse regardless
+        # of the Coulomb wall height.  q defaults to all-(-1) if not supplied.
+        q_kin = q if q is not None else torch.full_like(s, -1.0)
+        E_kin_width = (self.C_kin.to(R.device, R.dtype)
+                       * (q_kin.pow(2) / s.clamp(min=1e-4).pow(2))).sum()
         E_s = self.k_s * (s - s0).pow(2).sum()
         E_c = (
             self.k0 * (c0 - 1.0).pow(2).sum()
@@ -103,12 +118,13 @@ class AuroraConstraints(nn.Module):
         _, r = pairwise_vectors(R, x)
         k_loc = self.k_loc_Z.to(R.device, R.dtype)[:, None] + loc[None, :]
         E_loc = (ownership * k_loc.clamp(min=0.0) * r.pow(2)).sum()
-        E_constraints = E_s + E_c + E_forbidden + E_mobile + E_loc
+        E_constraints = E_s + E_c + E_forbidden + E_mobile + E_loc + E_kin_width
         return {
             "E_s": E_s,
             "E_c": E_c,
             "E_forbidden_l": E_forbidden,
             "E_mobile_lock": E_mobile,
             "E_loc": E_loc,
+            "E_kin_width": E_kin_width,
             "E_constraints": E_constraints,
         }

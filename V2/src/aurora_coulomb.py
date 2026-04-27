@@ -33,7 +33,7 @@ class AuroraCoulomb(nn.Module):
                  gamma_nn: float = 0.08,
                  gamma_ne: float = 0.04,
                  gamma_ee: float = 0.08,
-                 wall_A_default: float = 150.0,
+                 wall_A_default: float = 2500.0,
                  wall_B_default: float = 3.0,
                  s_core_default: float = 0.35,
                  device: Optional[torch.device | str] = None,
@@ -107,9 +107,14 @@ class AuroraCoulomb(nn.Module):
             E_Ne = K_COULOMB * (Z_coul[:, None] * q[None, :] / shielded_radius(r_ne, self.gamma_ne)).sum()
             s_core = self.s_core.to(R.device, R.dtype)
             denom = s[None, :].pow(2) + s_core[:, None].pow(2)
-            wall = self.wall_A.to(R.device, R.dtype)[:, None] * torch.exp(
-                -self.wall_B.to(R.device, R.dtype)[:, None] * r_ne.pow(2) / denom.clamp(min=1e-8)
-            )
+            # Scale wall by Z_coul[I] * |q[α]| so the barrier auto-adjusts to the
+            # actual Coulomb strength at every nucleus-carrier pair.  wall_A is now
+            # a dimensionless amplitude (default 2500) rather than an absolute energy.
+            wall = (self.wall_A.to(R.device, R.dtype)[:, None]
+                    * Z_coul.abs().to(R.dtype)[:, None]
+                    * q.abs().to(R.dtype)[None, :]
+                    * torch.exp(-self.wall_B.to(R.device, R.dtype)[:, None]
+                                * r_ne.pow(2) / denom.clamp(min=1e-8)))
             E_wall_Ne = wall.sum()
         else:
             E_Ne = zero
