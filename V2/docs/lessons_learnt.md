@@ -232,3 +232,43 @@ This gives E a grad_fn through the active space, lets carriers move, then re-fre
 ## 10. Guard weight scheduling (implemented but irrelevant)
 
 The `_guard_weight(epoch)` schedule (1.0 → 0.1 → 0.01) was implemented based on the hypothesis that guard loss was dominating training. Post-audit diagnosis (point 3) showed this was wrong — guard gradient is zero by construction. The schedule is harmless and kept for future use cases where guard might have a non-zero gradient (e.g., if carrier positions are not fully detached).
+
+---
+
+## 17. Phase F0 energy-channel audit — key findings
+
+**What the audit revealed (Phase D checkpoint, Ag2–Ag10):**
+
+1. **All energy channels scale linearly with n** — every term (E_coul, E_wall_Ne, E_kin_width, E_exchange) grows as ~const × n. The neutral energies are completely smooth. The model treats the cluster as n independent Ag atoms for all neutral states.
+
+2. **Ag5/Ag6 catastrophe is in the charged states, not the neutral** — neutral energies are smooth for all n. The IP disaster (IP=1239 vs ref=138 for Ag5) arises because the injected hole collapses to ONE nucleus (Q_eff spread ≈ 0.996 for cation, 0.970 for anion). This extreme localization creates massive Coulomb destabilization.
+
+3. **E_aniso_ne and E_corr are both INACTIVE** — toggle ablation shows |ΔEA| < 1 and |ΔIP| < 1 kcal/mol when either channel is disabled, across Ag2, Ag3, AND Ag5. These channels contribute negligibly in the current checkpoint.
+
+4. **No single channel toggle reduces Ag5 IP by more than ~100 kcal/mol** — the catastrophe is structural (carrier position), not a channel-weighting problem.
+
+5. **E_coul = E_NN + E_Ne + E_ee + E_wall_Ne** (aurora_coulomb.py). E_wall_d, E_wall_mobile, E_wall_injected are sub-breakdowns of E_wall_Ne and are NOT separately included in E_coul.
+
+**Root cause diagnosis:**
+The injected carrier (electron in anion, hole in cation) localizes on ONE nucleus for Ag5 and Ag6. For Ag7–10, the DFT geometries happen to allow better delocalization → those clusters work. The model has no size-dependent delocalization physics — there is no energy term that penalizes localized injected carriers.
+
+**Design decision:** Implement IPR-based delocalization penalty (`E_redox_deloc = a_e * Σw²_Ie + a_h * Σw²_Ih` where w²_Iα is the squared ownership weight of injected carrier I on atom α). This penalizes localized injected carriers and provides a force pushing them toward delocalized positions.
+
+---
+
+## 18. aurora_coulomb.py — wall energy structure
+
+**E_wall_Ne = Σ_{atoms,carriers} wall_A * |Z| * |q| * ws * exp(-wall_B * r² / denom)**
+
+This is the TOTAL wall (Pauli) repulsion sum. It appears as a single term in E_coul.
+
+E_wall_d, E_wall_mobile, E_wall_injected are sub-breakdowns:
+- d-band: ws_raw ≥ 0.5
+- mobile: 0.005 ≤ ws_raw < 0.20
+- injected: 0.20 ≤ ws_raw < 0.5
+
+These three SUM to E_wall_Ne (within float32 precision ~0.01 kcal/mol).
+For Ag5: E_wall_d ≈ +275000, E_wall_mobile ≈ +825, E_wall_injected ≈ 0 (neutral).
+The d-band cores dominate 99.7% of wall energy.
+
+**Implication for enable_wall toggle:** Zeroing E_wall_Ne removes the total wall. E_wall_d is NOT subtracted separately — it is a sub-component of E_wall_Ne already included in E_coul.

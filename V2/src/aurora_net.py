@@ -13,6 +13,7 @@ from aurora_carrier_offset import AuroraCarrierOffset
 from aurora_constraints import AuroraConstraints
 from aurora_coulomb import AuroraCoulomb, inv_softplus
 from aurora_overlap import AuroraOverlap
+from aurora_redox_delocalization import AuroraRedoxDelocalization
 from aurora_valence import AuroraValenceCorrection
 
 
@@ -89,6 +90,9 @@ class AuroraNet(nn.Module):
         # Initialised to 0 so the model is equivalent to the pre-offset version
         # until train_ag2_offsets.py sets them via analytic_solve().
         self.carrier_offset = AuroraCarrierOffset(device=device)
+        # IPR-based delocalization penalty: penalises injected-carrier localization.
+        # Initialised to a_e = a_h = 0 → no effect until train_redox_deloc.py runs.
+        self.redox_deloc = AuroraRedoxDelocalization(device=device)
         self.strict_neutrality = bool(strict_neutrality)
         self.allow_net_charge = bool(allow_net_charge)
 
@@ -111,7 +115,16 @@ class AuroraNet(nn.Module):
     # Keep old name as alias so existing callers (run_aurora_md.py) don't break.
     check_charge_policy = validate_charge_policy
 
-    def forward(self, R: torch.Tensor, debug: bool = False):
+    def forward(self, R: torch.Tensor, debug: bool = False,
+                enable_aniso_ne: bool = True, enable_corr: bool = True,
+                enable_pauli: bool = True, enable_carrier_offset: bool = True,
+                enable_wall: bool = True, enable_kin_width: bool = True):
+        """Forward pass with optional energy-channel toggles for ablation studies.
+
+        All enable_* flags default to True so existing callers are unaffected.
+        When a flag is False, that channel's contribution to E_total is zeroed,
+        but the raw value is still computed and reported in the breakdown dict.
+        """
         active = self.active
         s = active.s
         c1 = active.c1_effective
@@ -151,16 +164,34 @@ class AuroraNet(nn.Module):
         # so it does not alter carrier relaxation dynamics or forces.
         offset_info = self.carrier_offset(active.carrier_type_id)
 
+        # IPR delocalization penalty — differentiable w.r.t. carrier positions
+        # (ownership weights depend on x).  Active only when a_e/a_h > 0.
+        deloc_info = self.redox_deloc(w, active.carrier_type_id)
+
+        # ── Energy assembly with ablation toggles ─────────────────────────────
+        zero = R.sum() * 0.0
+
+        E_coul = coul_info["E_coul"]
+        if not enable_wall:
+            # E_wall_Ne is the total wall term included in E_coul.
+            # E_wall_d/mobile/injected are sub-breakdowns of E_wall_Ne, not separate.
+            E_coul = E_coul - coul_info["E_wall_Ne"]
+
+        E_con = con_info["E_constraints"]
+        if not enable_kin_width:
+            E_con = E_con - con_info["E_kin_width"]
+
         E_total = (
             E_host
-            + coul_info["E_coul"]
-            + overlap_info["E_exchange"]
-            + overlap_info["E_corr"]
+            + E_coul
+            + (overlap_info["E_exchange"] if enable_pauli else zero)
+            + (overlap_info["E_corr"] if enable_corr else zero)
             + overlap_info["E_signed_bonding"]
-            + overlap_info["E_aniso_ne"]
+            + (overlap_info["E_aniso_ne"] if enable_aniso_ne else zero)
             + val_info["E_valence_corr"]
-            + con_info["E_constraints"]
-            + offset_info["E_carrier_offset"]
+            + E_con
+            + (offset_info["E_carrier_offset"] if enable_carrier_offset else zero)
+            + deloc_info["E_redox_deloc"]
         )
         breakdown = {
             "E_host": E_host,
@@ -184,6 +215,11 @@ class AuroraNet(nn.Module):
             "E_carrier_offset":           offset_info["E_carrier_offset"],
             "E_offset_injected_electron": offset_info["E_offset_injected_electron"],
             "E_offset_injected_hole":     offset_info["E_offset_injected_hole"],
+            "E_redox_deloc":              deloc_info["E_redox_deloc"],
+            "E_deloc_e":                  deloc_info["E_deloc_e"],
+            "E_deloc_h":                  deloc_info["E_deloc_h"],
+            "ipr_e_mean":                 deloc_info["ipr_e_mean"],
+            "ipr_h_mean":                 deloc_info["ipr_h_mean"],
             "E_total": E_total,
         }
         info = {
