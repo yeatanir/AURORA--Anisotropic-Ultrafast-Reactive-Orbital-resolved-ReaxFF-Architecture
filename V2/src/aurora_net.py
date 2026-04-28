@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from aurora_active_space import AuroraActiveSpace, CarrierInitialization
+from aurora_carrier_offset import AuroraCarrierOffset
 from aurora_constraints import AuroraConstraints
 from aurora_coulomb import AuroraCoulomb, inv_softplus
 from aurora_overlap import AuroraOverlap
@@ -84,6 +85,10 @@ class AuroraNet(nn.Module):
         self.overlap = AuroraOverlap(elements, device=device, core_widths=self.core_widths)
         self.constraints = AuroraConstraints(elements, device=device)
         self.valence = AuroraValenceCorrection(elements, device=device)
+        # Minimal carrier-type redox offset: one scalar per injected carrier type.
+        # Initialised to 0 so the model is equivalent to the pre-offset version
+        # until train_ag2_offsets.py sets them via analytic_solve().
+        self.carrier_offset = AuroraCarrierOffset(device=device)
         self.strict_neutrality = bool(strict_neutrality)
         self.allow_net_charge = bool(allow_net_charge)
 
@@ -142,6 +147,10 @@ class AuroraNet(nn.Module):
         Q_eff = self.overlap.effective_atomic_charge(self.Z_coul.to(R.device, R.dtype), active.q, w)
         n_e = self.overlap.electron_population(active.q, w)
 
+        # Carrier-type redox offset — constant w.r.t. carrier positions,
+        # so it does not alter carrier relaxation dynamics or forces.
+        offset_info = self.carrier_offset(active.carrier_type_id)
+
         E_total = (
             E_host
             + coul_info["E_coul"]
@@ -151,6 +160,7 @@ class AuroraNet(nn.Module):
             + overlap_info["E_aniso_ne"]
             + val_info["E_valence_corr"]
             + con_info["E_constraints"]
+            + offset_info["E_carrier_offset"]
         )
         breakdown = {
             "E_host": E_host,
@@ -171,6 +181,9 @@ class AuroraNet(nn.Module):
             "E_kin_width": con_info["E_kin_width"],
             "E_forbidden_l": con_info["E_forbidden_l"],
             "E_mobile_lock": con_info["E_mobile_lock"],
+            "E_carrier_offset":           offset_info["E_carrier_offset"],
+            "E_offset_injected_electron": offset_info["E_offset_injected_electron"],
+            "E_offset_injected_hole":     offset_info["E_offset_injected_hole"],
             "E_total": E_total,
         }
         info = {

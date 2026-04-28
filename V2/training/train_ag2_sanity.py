@@ -158,6 +158,15 @@ def make_sanity_groups(model, phase: str):
             model.overlap.C_same, model.overlap.C_opp, model.overlap.l_corr,
         ], 1e-4)
 
+    if phase in ("D",):
+        # Offset-only training: carrier-type redox scalars.
+        # In practice, these are set analytically (analytic_solve), not by SGD.
+        # This group exists so carrier_offset params appear in trainable_state_dict.
+        _add(groups, "carrier_offset", [
+            model.carrier_offset.eps_injected_electron,
+            model.carrier_offset.eps_injected_hole,
+        ], 1.0)
+
     # Active latents always frozen during global-param training
     for p in model.active.parameters():
         p.requires_grad_(False)
@@ -312,6 +321,9 @@ LR_BY_PARAM = {
     "overlap.u_d":    1e-3,
     "overlap.A_same": 1e-3,
     "overlap.A_opp":  1e-3,
+    # Phase D — carrier-type redox offset scalars (analytic solve preferred)
+    "carrier_offset.eps_injected_electron": 1.0,
+    "carrier_offset.eps_injected_hole":     1.0,
 }
 MAX_GRAD_NORM = 10.0          # global gradient-norm clip for joint trainer
 W_EA = 1.0 / 100.0 ** 2      # default Phase A EA weight: unit error ≈ 100 kcal/mol
@@ -1104,7 +1116,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run",    action="store_true")
     parser.add_argument("--phase",      action="append",
-                        choices=["A", "B", "B_overlap", "C"],
+                        choices=["A", "B", "B_overlap", "C", "D"],
                         help="Training phase(s) to run (can repeat: --phase A --phase B_overlap). "
                              "B_overlap trains only overlap params with all Coulomb frozen.")
     parser.add_argument("--epochs",     type=int, default=5)

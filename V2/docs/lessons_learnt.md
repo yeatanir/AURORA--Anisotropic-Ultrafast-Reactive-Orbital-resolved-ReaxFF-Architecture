@@ -137,6 +137,27 @@ Neither case produces a parameter that changes Ecat−Ean without equally changi
 
 **Do not**: continue Phase B overlap training, raise LR again, or scan more parameter combinations. The sensitivity scan is definitive.
 
+## 12. Phase D carrier-type redox offset — analytic solve is exact
+
+**Result (2026-04-28):**
+- Baseline (Phase A locked): EA = +24.776, IP = +185.385 kcal/mol
+- Analytic solution: eps_e = +0.3159 kcal/mol, eps_h = −5.7353 kcal/mol
+- Verification: EA = +24.460, IP = +179.650 (residuals < 0.0001 kcal/mol)
+- Neutral E_carrier_offset = 0.000000 kcal/mol (confirmed exactly zero)
+
+**Why exact:** E_offset is constant w.r.t. carrier positions. It does not enter `relax_electrons`, so re-relaxation does not shift the corrected energy. The analytic formula `eps_e = EA_old − EA_target` holds to machine precision.
+
+**Transfer result (Ag3–Ag10, no refitting):**
+- Dominant error: `raw_wall_A` and `raw_B_ne` are shape (2,) in the Ag2 checkpoint but shape (n,) for Agn → skipped by `compatible_load_trainable_state`. This produces errors of ~270 kcal/mol in EA and 300–1900 kcal/mol in IP regardless of offset.
+- Offset contribution: exactly +0.316 (anion) and −5.735 (cation) per cluster, confirming offset does not contaminate transfer beyond its own magnitude.
+- MAE comparison: with offset (EA=274.3, IP=627.8) vs no-offset (EA=273.9, IP=633.5). Offset is neutral on transfer — neither harmful nor helpful at this scale.
+
+**Conclusion:** The offset is physically correct and mathematically consistent. It solves the EA/IP degeneracy problem for Ag2. Transfer generalization to Agn clusters is blocked by the per-atom parameter shape mismatch (raw_wall_A, raw_B_ne), not by the offset term. Phase E should extend those per-atom parameters to multi-element / multi-cluster training.
+
+**Visualization:** carriers_ag2_{neutral,anion,cation}.{csv,xyz,png} written to results/visuals/ag2/. Injected electron sits 1.37 Å from nucleus (no collapse). Q_eff asymmetry = 0.000 (anion perfectly symmetric). Injected hole at 1.38 Å.
+
+---
+
 ## 10. Guard weight scheduling (implemented but irrelevant)
 
 The `_guard_weight(epoch)` schedule (1.0 → 0.1 → 0.01) was implemented based on the hypothesis that guard loss was dominating training. Post-audit diagnosis (point 3) showed this was wrong — guard gradient is zero by construction. The schedule is harmless and kept for future use cases where guard might have a non-zero gradient (e.g., if carrier positions are not fully detached).

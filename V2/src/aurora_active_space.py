@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional
 import torch
 import torch.nn as nn
 
+from aurora_carrier_offset import carrier_type_ids_from_names
+
 
 @dataclass
 class CarrierInitialization:
@@ -20,11 +22,13 @@ class CarrierInitialization:
     lmax: torch.Tensor
     loc: torch.Tensor
     mobile: torch.Tensor
-    spin: torch.Tensor       # [Ne] — values +1 or -1; physically assigned
-    wall_scale: torch.Tensor # [Ne] — per-carrier wall amplitude scaling factor:
-                             #   d_band: 1.0, conduction/donor: 0.02, injected: 0.002
+    spin: torch.Tensor          # [Ne] — values +1 or -1; physically assigned
+    wall_scale: torch.Tensor    # [Ne] — per-carrier wall amplitude scaling factor
     names: List[str]
     metadata: List[Dict[str, Any]]
+    carrier_type_id: torch.Tensor  # [Ne] — explicit type IDs from carrier names:
+                                   #   0=d_band, 1=conduction, 2=injected_electron,
+                                   #   3=injected_hole.  Never inferred from wall_scale.
 
 
 def default_device(requested: str = "auto") -> torch.device:
@@ -198,8 +202,12 @@ def initialize_carriers(
         wall_scale = torch.empty((0,), dtype=dtype, device=device)
         names = []
 
+    # Derive carrier type IDs from names — not from wall_scale.
+    # This is the canonical source of carrier-type identity used by AuroraCarrierOffset.
+    type_ids = carrier_type_ids_from_names(names).to(device=device)
+
     return CarrierInitialization(x0, q, s0, Z, owner, lmax, loc, mobile, spin,
-                                 wall_scale, names, rows)
+                                 wall_scale, names, rows, type_ids)
 
 
 class AuroraActiveSpace(nn.Module):
@@ -228,6 +236,10 @@ class AuroraActiveSpace(nn.Module):
         self.register_buffer("mobile", init.mobile.clone())
         self.register_buffer("spin", init.spin.clone())
         self.register_buffer("wall_scale", init.wall_scale.clone())
+        # carrier_type_id is derived from carrier names at construction time.
+        # It is a buffer (not a parameter) because the carrier topology is fixed.
+        # NEVER infer carrier type from wall_scale — that classification caused bugs.
+        self.register_buffer("carrier_type_id", init.carrier_type_id.clone())
         self.names = list(init.names)
         self.metadata = list(init.metadata)
 
