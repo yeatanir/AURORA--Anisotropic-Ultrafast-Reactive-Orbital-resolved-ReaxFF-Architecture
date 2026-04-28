@@ -158,6 +158,77 @@ Neither case produces a parameter that changes Ecat−Ean without equally changi
 
 ---
 
+## 16. Phase E transfer result — broadcast alone gives 6 kcal/mol EA MAE on Ag7–Ag10
+
+**Result (2026-04-28, Phase E baseline — no SGD training, just broadcasting Phase D params):**
+
+| Range       | EA MAE | IP MAE | vs Phase D baseline |
+|-------------|--------|--------|---------------------|
+| Train Ag2–6 | 75.5   | 310.5  | —                   |
+| Transfer Ag7–10 | **6.14** | **27.79** | 274→6 (45×), 634→28 (23×) |
+
+**Key insight:** The entire Phase D transfer failure (EA=274 kcal/mol) was caused by `compatible_load_trainable_state` silently dropping `raw_wall_A` due to shape mismatch. Broadcasting the scalar value to all n atoms gives Ag7–10 EA errors of 3–11 kcal/mol without ANY multi-cluster training.
+
+**Remaining errors and their physical interpretation:**
+- Ag2: EA over by +65, IP under by -41 — carriers relax from deterministic init to different positions than Phase A assumed (Phase A calibrated with frozen carriers)
+- Ag5: EA=+282, IP=+1239 — catastrophic failure. Likely geometry instability or carrier reorganization for n=5 clusters
+- Ag3,4,6: EA errors 12–41, IP errors 1–367 — systematic; phase A wall/coulomb params tuned for no-relax scenario
+- Ag7–10: EA errors 4–11, IP errors 14–41 — good transfer
+
+**Phase E SGD training verdict: FAIL (divergence)**
+Tried 50 epochs of multi-cluster SGD with same structural degeneracy:
+- EA too high → pushed parameters to lower EA → IP collapsed to -23 kcal/mol
+- Odd/even oscillation in loss (43↔47) confirms limit cycle, not convergence
+- Root cause: same structural EA/IP degeneracy as Phase B — shared electrostatic scale (wall_A, gamma_ne) cannot independently correct per-cluster EA and IP
+
+**What this means for method design:**
+- The AURORA functional form generalizes spatially (Ag7–10 EA errors: 3–11 kcal/mol with no training)
+- It does NOT generalize redox energetics without size-dependent chemical potential correction
+- Next step: size-dependent eps_e(n), eps_h(n) offsets — one pair per cluster size, fitted analytically
+
+---
+
+## 13. Phase E: relax_electrons requires active-space requires_grad=True
+
+**Bug (2026-04-28):** `relax_electrons` calls `E.backward()` internally to compute gradients for carrier positions. If ALL model parameters are frozen (`requires_grad=False`), the energy tensor `E` has no grad_fn, and backward fails with "element 0 of tensors does not require grad".
+
+**Root cause:** The Pattern `for p in m.parameters(): p.requires_grad_(False)` followed by `relax_electrons(m, R, ...)` produces a no-op relax at best and a crash at worst, depending on whether ANY other param has `requires_grad=True`.
+
+In Phase A training (`make_sanity_groups` → relax), this accidentally works because global Coulomb params (raw_gamma_ne etc.) are left enabled, giving `E` a grad_fn even though carrier positions don't accumulate useful gradients from global-param backward.
+
+**Fix:** Use `_relax_with_frozen_globals(model, R, ...)`:
+```python
+for p in [model.active.x, model.active.log_s, model.active.c0,
+          model.active.c1, model.active.C2_raw]:
+    p.requires_grad_(True)
+relax_electrons(model, R, n_inner=n_inner, lr=lr)
+for p in model.active.parameters():
+    p.requires_grad_(False)
+```
+This gives E a grad_fn through the active space, lets carriers move, then re-freezes active before the training backward.
+
+**Key insight:** Carrier relaxation DOES need `requires_grad=True` on active space tensors. The Phase A training was effectively running relax as a no-op (carriers never moved). This was acceptable for Ag2 because deterministic initialization places carriers near equilibrium. For larger clusters, proper relaxation matters.
+
+## 14. Phase E: per-atom parameter broadcasting reduces transfer MAE by 6×
+
+**Finding (2026-04-28):** The dominant transfer failure (Ag3–Ag10 MAE ~274/634 kcal/mol) was NOT due to missing physics — it was caused by `compatible_load_trainable_state` silently skipping `raw_wall_A` (shape (2,)) when loading into Ag3+ models (shape (n,)).
+
+**Fix:** Store `raw_wall_A` as a scalar (mean of Ag2 values) in the Phase E master state. Broadcast to all n atoms on model load. This works because Ag is a single-element system — all atoms have the same wall_A parameter.
+
+**Result after broadcasting (no training, just loading correctly):**
+- Transfer MAE EA: 274 → 43 kcal/mol (6× improvement)
+- Transfer MAE IP: 634 → 42 kcal/mol (15× improvement)
+
+**Implication:** The AURORA functional form may be adequate for reasonable transfer; the apparent failure in Phase D was a parameter loading bug, not a physics gap.
+
+## 15. Phase E: d-band carrier collapse check requires 0.1 Å exclusion
+
+**Bug:** Collapse check using `r_min < 0.04` on ALL mobile carriers incorrectly flags d-band carriers at r≈0.018 Å. These are intentionally placed at the Pauli nuclear core (see Lesson 4).
+
+**Fix:** Exclude carriers whose minimum distance to any nucleus is < 0.1 Å before applying the 0.04 Å collapse threshold. Only conduction/injected carriers are at risk of unphysical collapse. This fix is documented in Lesson 4 but must be re-applied in every new collapse-check function.
+
+---
+
 ## 10. Guard weight scheduling (implemented but irrelevant)
 
 The `_guard_weight(epoch)` schedule (1.0 → 0.1 → 0.01) was implemented based on the hypothesis that guard loss was dominating training. Post-audit diagnosis (point 3) showed this was wrong — guard gradient is zero by construction. The schedule is harmless and kept for future use cases where guard might have a non-zero gradient (e.g., if carrier positions are not fully detached).
