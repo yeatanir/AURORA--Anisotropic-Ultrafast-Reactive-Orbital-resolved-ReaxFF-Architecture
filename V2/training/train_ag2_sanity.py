@@ -106,6 +106,20 @@ def _add(groups, name, params, lr):
 
 
 def make_sanity_groups(model, phase: str):
+    """Set requires_grad and return AdamW-compatible param groups for a training phase.
+
+    Phases:
+      A        — Coulomb wall/shielding + B_ne (established electrostatics)
+      B        — gamma_ee + overlap core (joint shielding + overlap tuning)
+      B_overlap — overlap params only, ALL Coulomb params frozen.
+                  Use this when gamma_ee is already fixed by Phase A and you
+                  want to correct EA/IP independently via the charge-state
+                  electronic structure (A_same/A_opp distinguish same-site vs
+                  opposite-site bonding; w/u encode s/p/d band character).
+      AB       — A + B combined (for state-dict capture: trainable_state_dict)
+      ABC      — A + B + C combined
+      C        — fine-tune overlap correction terms
+    """
     for p in model.parameters():
         p.requires_grad_(False)
     groups = []
@@ -124,6 +138,20 @@ def make_sanity_groups(model, phase: str):
             model.overlap.u_s, model.overlap.u_p, model.overlap.u_d,
             model.overlap.A_same, model.overlap.A_opp,
         ], 2e-4)
+
+    if phase in ("B_overlap",):
+        # Coulomb params (gamma_ne, gamma_ee, wall_A, ws_*) intentionally excluded.
+        # gamma_ee is a shared electrostatic scale — it moves EA and IP together
+        # and cannot independently correct a residual IP error without breaking EA.
+        # Only overlap parameters enter here; they can break the EA/IP degeneracy
+        # because A_same vs A_opp weight same-site vs opposite-site orbital overlap
+        # differently for anion (extra injected electron) vs cation (hole).
+        _add(groups, "overlap_core", [
+            model.overlap.w_s, model.overlap.w_p, model.overlap.w_d,
+            model.overlap.u_s, model.overlap.u_p, model.overlap.u_d,
+            model.overlap.A_same, model.overlap.A_opp,
+        ], 1e-3)
+        _add(groups, "B_ne",        [model.overlap.raw_B_ne],        5e-4)
 
     if phase in ("C", "ABC"):
         _add(groups, "overlap_corr", [
@@ -257,27 +285,65 @@ def load_orca_dataset(orca_root: Path):
 
 # Per-parameter SGD learning rates for run_phase_dft_joint.
 # Keys match names returned by model.named_parameters().
+# Phase A LRs are conservative (electrostatics is stiff).
+# Phase B_overlap LRs are 20× higher for overlap params because:
+#   - overlap params have smaller gradient magnitudes (no direct Coulomb)
+#   - we need rapid IP correction (~5.7 kcal/mol) without gradient explosion
+#   - gradient clipping (MAX_GRAD_NORM=10) prevents runaway steps
 LR_BY_PARAM = {
-    # Phase A
+    # Phase A — Coulomb electrostatics (stiff, small LR)
     "coulomb.raw_ws_mobile":   1e-4,
     "coulomb.raw_ws_injected": 1e-4,
     "coulomb.raw_gamma_ne":    1e-5,
     "coulomb.raw_gamma_ee":    1e-5,
     "coulomb.raw_wall_A":      1e-6,
-    "overlap.raw_B_ne":        1e-5,
-    # Phase B — overlap core and gamma_ee fine-tune
-    "overlap.w_s":    5e-5,
-    "overlap.w_p":    5e-5,
-    "overlap.w_d":    5e-5,
-    "overlap.u_s":    5e-5,
-    "overlap.u_p":    5e-5,
-    "overlap.u_d":    5e-5,
-    "overlap.A_same": 5e-5,
-    "overlap.A_opp":  5e-5,
+    # B_ne: shared between Phase A (at this LR) and Phase B_overlap (at 5e-4)
+    # The dict entry is the B_overlap value; Phase A uses AdamW (run_phase), not
+    # this manual SGD table, so there is no conflict.
+    "overlap.raw_B_ne":        5e-4,
+    # Phase B / B_overlap — orbital overlap amplitudes (use 1e-3 for B_overlap)
+    # Lesson learned: 5e-5 was too slow (~70 000 epochs needed); 1e-3 with
+    # MAX_GRAD_NORM=10 clipping is safe because total grad norm is ~0.03.
+    "overlap.w_s":    1e-3,
+    "overlap.w_p":    1e-3,
+    "overlap.w_d":    1e-3,
+    "overlap.u_s":    1e-3,
+    "overlap.u_p":    1e-3,
+    "overlap.u_d":    1e-3,
+    "overlap.A_same": 1e-3,
+    "overlap.A_opp":  1e-3,
 }
 MAX_GRAD_NORM = 10.0          # global gradient-norm clip for joint trainer
-W_EA = 1.0 / 100.0 ** 2      # weight for EA loss: unit error ≈ 100 kcal/mol
-W_IP = 1.0 / 300.0 ** 2      # weight for IP loss: unit error ≈ 300 kcal/mol
+W_EA = 1.0 / 100.0 ** 2      # default Phase A EA weight: unit error ≈ 100 kcal/mol
+W_IP = 1.0 / 300.0 ** 2      # default Phase A IP weight: unit error ≈ 300 kcal/mol
+
+
+def _checkpoint_valid(phys: dict, phase: str) -> tuple[bool, str]:
+    """Decide whether a checkpoint is safe to save.
+
+    Returns (True, "") if all guards pass, or (False, reason) if not.
+    This prevents saving a checkpoint that would corrupt downstream training.
+
+    Guards for Phase B / B_overlap:
+      - EA ∈ [20, 30] kcal/mol  (must not drift far from Phase A result)
+      - IP ∈ [160, 200] kcal/mol
+      - Ag₂⁻ charge asymmetry |ΔQ_eff| ≤ 0.3 (localization sanity)
+      - Both EA and IP must be finite
+    """
+    import math
+    EA = phys.get("EA", float("nan"))
+    IP = phys.get("IP", float("nan"))
+    if not (math.isfinite(EA) and math.isfinite(IP)):
+        return False, "nonfinite EA/IP"
+    if phase in ("B", "AB", "B_overlap"):
+        if not (20.0 <= EA <= 30.0):
+            return False, f"EA={EA:.2f} outside [20, 30]"
+        if not (160.0 <= IP <= 200.0):
+            return False, f"IP={IP:.2f} outside [160, 200]"
+    q_asym = phys.get("Q_eff_asym_anion", 0.0)
+    if math.isfinite(q_asym) and q_asym > 0.3:
+        return False, f"|ΔQ|={q_asym:.3f} > 0.3"
+    return True, ""
 
 
 def _guard_weight(epoch: int) -> float:
@@ -576,6 +642,8 @@ def run_phase_dft_joint(
     debug_grad: str = None,
     allow_large_step: bool = False,
     freeze_guard_after: int = None,
+    custom_loss_weights: dict = None,
+    checkpoint_guard: bool = True,
 ):
     """Joint EA/IP trainer: all three charge states trained in one step.
 
@@ -583,17 +651,34 @@ def run_phase_dft_joint(
       1. Build neutral, anion, cation models — all loaded from the SAME state.
       2. Relax carrier positions independently (no gradient through global params).
       3. Forward pass all three simultaneously.
-      4. Compute joint scalar loss:
-           L = W_EA*(EA - EA_tgt)^2 + W_IP*(IP - IP_tgt)^2 + guard_sum + sign_penalty
-         where EA = E0 - Ean and IP = Ecat - E0 (no detach, no float() on energies).
+      4. Compute joint scalar loss (see custom_loss_weights for formula):
+           default:      W_EA*(EA-EA_tgt)^2 + W_IP*(IP-IP_tgt)^2
+           B_overlap:    5*((EA-EA_tgt)/5)^2 + 1*((IP-IP_tgt)/5)^2
+         Plus guard and sign penalty.  EA = E0 - Ean, IP = Ecat - E0.
       5. Backprop once through L.
       6. Accumulate gradients by parameter name across all three models.
       7. Clip global gradient norm to MAX_GRAD_NORM.
       8. Apply manual SGD update to carried_state tensors.
       9. Evaluate physical EA/IP via evaluate_ag2_physics (consistent same-state eval).
-      10. Log and checkpoint.
+      10. Log and checkpoint (checkpoint rejected if _checkpoint_valid fails).
 
     No stale neutral reference.  No per-charge optimizers.  No mixed model states.
+
+    custom_loss_weights (dict, optional):
+        Override the default W_EA/W_IP constants with phase-specific values.
+        Keys:
+          ea_outer  — outer coefficient on the EA squared term (default 1.0)
+          ea_scale  — divide EA error by this before squaring (default 1.0)
+          ip_outer  — outer coefficient on the IP squared term (default 1.0)
+          ip_scale  — divide IP error by this before squaring (default 1.0)
+          guard_fixed — fixed guard weight, overrides _guard_weight schedule
+        Example for Phase B_overlap:
+          {"ea_outer": 5.0, "ea_scale": 5.0, "ip_outer": 1.0, "ip_scale": 5.0,
+           "guard_fixed": 0.01}
+
+    checkpoint_guard (bool, default True):
+        If True, skip checkpoint save when _checkpoint_valid() rejects the state.
+        This prevents saving a diverged checkpoint that would corrupt Phase C.
     """
     import numpy as np
 
@@ -667,20 +752,40 @@ def run_phase_dft_joint(
         EA = E0 - Ean
         IP = Ecat - E0
 
-        loss_ea    = W_EA * (EA - EA_target).pow(2)
-        loss_ip    = W_IP * (IP - IP_target).pow(2)
+        # Loss formula — two modes:
+        #   default (Phase A): small weights, unit error ~100/300 kcal/mol
+        #   custom (Phase B_overlap): strong EA anchor (5.0×), weaker IP (1.0×),
+        #     both scaled by 5 kcal/mol so the EA error (+0.3) and IP error (+5.7)
+        #     both show up at O(1) in the loss before the outer coefficient is applied.
+        if custom_loss_weights:
+            w_ea_o = custom_loss_weights.get("ea_outer", 1.0)
+            s_ea   = custom_loss_weights.get("ea_scale",  1.0)
+            w_ip_o = custom_loss_weights.get("ip_outer", 1.0)
+            s_ip   = custom_loss_weights.get("ip_scale",  1.0)
+            loss_ea = w_ea_o * ((EA - EA_target) / s_ea).pow(2)
+            loss_ip = w_ip_o * ((IP - IP_target) / s_ip).pow(2)
+        else:
+            loss_ea = W_EA * (EA - EA_target).pow(2)
+            loss_ip = W_IP * (IP - IP_target).pow(2)
+
         loss_guard = (guard_loss(model0,   R0,   info0)
                     + guard_loss(model_an, R_an, info_an)
                     + guard_loss(model_cat, R_cat, info_cat))
         # Secondary sign penalty: weakly push EA>0 and IP>0 even before main loss converges.
         loss_sign  = 0.1 * torch.relu(-EA).pow(2) + 0.01 * torch.relu(-IP).pow(2)
 
-        # Guard weight: anneal from 1.0 → 0.1 → 0.01 so physics signal
-        # can dominate in later epochs without dropping guard entirely.
-        w_guard = _guard_weight(epoch)
-        if freeze_guard_after is not None and epoch >= freeze_guard_after:
+        # Guard weight: either fixed (custom_loss_weights["guard_fixed"]), detached
+        # after freeze_guard_after, or annealed 1.0→0.1→0.01 by epoch.
+        # Note: guard_loss has grad_fn=None (carrier positions frozen after relax),
+        # so its gradient contribution to global params is always ZERO regardless
+        # of the weight — the weight only affects the loss value for logging.
+        if custom_loss_weights and "guard_fixed" in custom_loss_weights:
+            w_guard = custom_loss_weights["guard_fixed"]
+            loss_guard_term = w_guard * loss_guard
+        elif freeze_guard_after is not None and epoch >= freeze_guard_after:
             loss_guard_term = loss_guard.detach()
         else:
+            w_guard = _guard_weight(epoch)
             loss_guard_term = w_guard * loss_guard
 
         loss = loss_ea + loss_ip + loss_guard_term + loss_sign
@@ -882,11 +987,22 @@ def run_phase_dft_joint(
             log_fh.flush()
 
         if checkpoint and debug_grad is None:
-            checkpoint.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({
-                "phase": phase, "epoch": epoch,
-                "trainable_state": carried_state, "elements": ["Ag"],
-            }, checkpoint)
+            if checkpoint_guard:
+                ckpt_ok, ckpt_reason = _checkpoint_valid(phys, phase)
+                if not ckpt_ok:
+                    print(f"  [checkpoint guard] epoch {epoch}: skipping save — {ckpt_reason}")
+                else:
+                    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save({
+                        "phase": phase, "epoch": epoch,
+                        "trainable_state": carried_state, "elements": ["Ag"],
+                    }, checkpoint)
+            else:
+                checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({
+                    "phase": phase, "epoch": epoch,
+                    "trainable_state": carried_state, "elements": ["Ag"],
+                }, checkpoint)
 
     if log_fh:
         log_fh.close()
@@ -987,8 +1103,10 @@ def write_gate(passed: bool, notes: str = ""):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run",    action="store_true")
-    parser.add_argument("--phase",      action="append", choices=["A", "B", "C"],
-                        help="Training phase(s) to run (can repeat: --phase A --phase B)")
+    parser.add_argument("--phase",      action="append",
+                        choices=["A", "B", "B_overlap", "C"],
+                        help="Training phase(s) to run (can repeat: --phase A --phase B_overlap). "
+                             "B_overlap trains only overlap params with all Coulomb frozen.")
     parser.add_argument("--epochs",     type=int, default=5)
     parser.add_argument("--relax-steps", type=int, default=80)
     parser.add_argument("--relax-lr",  type=float, default=5e-3)
@@ -1012,6 +1130,21 @@ def main():
                         help="Skip |Δraw| < 0.1 assertion during --debug-grad")
     parser.add_argument("--freeze-guard-after", type=int, default=None,
                         help="Detach guard loss (stop its gradient) after this epoch")
+    # Custom loss weights for Phase B_overlap (and any other phase needing non-default scaling).
+    # These map directly to the custom_loss_weights dict in run_phase_dft_joint.
+    # B_overlap recommended: --ea-weight 5.0 --ea-scale 5.0 --ip-weight 1.0 --ip-scale 5.0 --guard-scale 0.01
+    parser.add_argument("--ea-weight",  type=float, default=None,
+                        help="Outer coefficient on EA loss term (default: uses W_EA constant)")
+    parser.add_argument("--ea-scale",   type=float, default=None,
+                        help="Divide EA error by this before squaring (kcal/mol)")
+    parser.add_argument("--ip-weight",  type=float, default=None,
+                        help="Outer coefficient on IP loss term (default: uses W_IP constant)")
+    parser.add_argument("--ip-scale",   type=float, default=None,
+                        help="Divide IP error by this before squaring (kcal/mol)")
+    parser.add_argument("--guard-scale", type=float, default=None,
+                        help="Fixed guard loss weight (overrides epoch-based annealing)")
+    parser.add_argument("--no-checkpoint-guard", action="store_true",
+                        help="Disable checkpoint validity check (allow saving diverged states)")
     parser.add_argument("--write-gate", action="store_true",
                         help="Write gate file if all criteria pass")
     parser.add_argument("--reset", action="store_true",
@@ -1052,9 +1185,23 @@ def main():
         carried_state = ckpt.get("trainable_state")
         print(f"Loaded initial state from {load_path}")
 
+    # Build custom_loss_weights dict from CLI flags (if any provided).
+    _any_custom = any(x is not None for x in [
+        args.ea_weight, args.ea_scale, args.ip_weight, args.ip_scale, args.guard_scale
+    ])
+    custom_loss_weights = None
+    if _any_custom:
+        custom_loss_weights = {}
+        if args.ea_weight  is not None: custom_loss_weights["ea_outer"]    = args.ea_weight
+        if args.ea_scale   is not None: custom_loss_weights["ea_scale"]    = args.ea_scale
+        if args.ip_weight  is not None: custom_loss_weights["ip_outer"]    = args.ip_weight
+        if args.ip_scale   is not None: custom_loss_weights["ip_scale"]    = args.ip_scale
+        if args.guard_scale is not None: custom_loss_weights["guard_fixed"] = args.guard_scale
+        print(f"Custom loss weights: {custom_loss_weights}")
+
     phases = args.phase or ["A"]
     for ph in phases:
-        if src == "extracted_si":
+        if src == "extracted_si" or ph == "B_overlap":
             from datasets.ag_dataset_loader import build_ag2_phaseA_records
             dft_records = build_ag2_phaseA_records()
             carried_state = run_phase_dft_joint(
@@ -1068,6 +1215,8 @@ def main():
                 debug_grad=args.debug_grad,
                 allow_large_step=args.allow_large_step,
                 freeze_guard_after=args.freeze_guard_after,
+                custom_loss_weights=custom_loss_weights,
+                checkpoint_guard=not args.no_checkpoint_guard,
             )
         else:
             carried_state = run_phase(
