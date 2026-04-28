@@ -455,6 +455,7 @@ def evaluate_ag2_physics(trainable_state, phase: str, device, records,
 
     energies = {}
     bds = {}
+    anion_diag: dict = {}
     for ch in (0, -1, +1):
         m, R = build_ag2(r_by_q[ch], ch, device)
         make_sanity_groups(m, phase)
@@ -465,6 +466,23 @@ def evaluate_ag2_physics(trainable_state, phase: str, device, records,
             E, info = m(R)
         energies[ch] = float(E)
         bds[ch] = tensor_breakdown_to_float(info["breakdown"])
+        if ch == -1:
+            Q_eff_an = info["Q_eff"].detach().cpu()
+            q_asym = float((Q_eff_an[0] - Q_eff_an[1]).abs()) if Q_eff_an.shape[0] >= 2 else 0.0
+            x_mob = m.active.x.detach()[m.active.mobile]
+            if x_mob.numel() > 0:
+                r_ne = (R[:, None, :] - x_mob[None, :, :]).norm(dim=-1)  # [N_atoms, N_mobile]
+                # Exclude mobile carriers that sit at or near a nucleus (conduction electrons
+                # at the Pauli core sit at r≈0 by design and are not injection-collapse events).
+                min_r_to_nucleus = r_ne.min(dim=0).values  # [N_mobile]
+                non_core = min_r_to_nucleus > 0.1
+                if non_core.any():
+                    min_rne = float(r_ne[:, non_core].min())
+                else:
+                    min_rne = float("inf")  # only core carriers present (no injected electron)
+            else:
+                min_rne = float("inf")
+            anion_diag = {"Q_eff_asym_anion": q_asym, "min_r_Ne_mobile_anion": min_rne}
 
     EA = energies[0] - energies[-1]
     IP = energies[+1] - energies[0]
@@ -477,6 +495,7 @@ def evaluate_ag2_physics(trainable_state, phase: str, device, records,
         "EA_error": EA - EA_target,
         "IP_error": IP - IP_target,
         "breakdowns": bds,
+        **anion_diag,
     }
 
 
