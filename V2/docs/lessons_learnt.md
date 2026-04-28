@@ -115,6 +115,28 @@ The 5× EA outer coefficient anchors EA strongly (current EA error is only +0.3 
 
 ---
 
+## 11. Parameter sensitivity scan — structural EA/IP degeneracy confirmed
+
+**Finding (full scan, 15 parameters evaluated):**
+
+| Pattern | Parameters | sep_score | opp_lock | Meaning |
+|---------|-----------|-----------|----------|---------|
+| Same-direction lock | gamma_ne, gamma_ee | 1.2–1.5 | ~1.0 | dEA ≈ dIP (shared electrostatic scale) |
+| Opposite-direction lock | ws_injected, wall_A, A_same, A_opp, w_s | ~0.99 | ~0.01 | dEA ≈ −dIP (pure E₀ shift) |
+| Essentially zero | w_p, w_d, u_p, u_d, u_s, B_ne | < 0.01 | — | Parameter has no Ag₂ sensitivity |
+
+No parameter achieved sep_score > 3. Best was gamma_ne at 1.46.
+
+**Physical interpretation:**
+- Case (a) same-direction (gamma_ne/ee): global electrostatic scale — shifts all charge states together, so EA and IP move in the same direction by the same amount. EA+IP changes, but cannot be controlled independently.
+- Case (b) opposite-direction (overlap and ws_*): primarily affects E(neutral). A drop in E₀ increases EA by δ and decreases IP by δ simultaneously. EA + IP = E_cat − E_an is conserved.
+
+Neither case produces a parameter that changes Ecat−Ean without equally changing Ean−E0. This is a **structural degeneracy of the functional form**, not a training or LR issue.
+
+**Conclusion:** The model cannot be trained to separately hit EA=24.46 and IP=179.65 with any combination of existing parameters. A charge-state-asymmetric correction term is needed — specifically, a parameter that enters the anion (q=−1) energy differently from the cation (q=+1) energy without equally perturbing the neutral.
+
+**Do not**: continue Phase B overlap training, raise LR again, or scan more parameter combinations. The sensitivity scan is definitive.
+
 ## 10. Guard weight scheduling (implemented but irrelevant)
 
 The `_guard_weight(epoch)` schedule (1.0 → 0.1 → 0.01) was implemented based on the hypothesis that guard loss was dominating training. Post-audit diagnosis (point 3) showed this was wrong — guard gradient is zero by construction. The schedule is harmless and kept for future use cases where guard might have a non-zero gradient (e.g., if carrier positions are not fully detached).
