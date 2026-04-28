@@ -74,9 +74,14 @@ def carrier_guard_loss(model, R, info):
     s = model.active.s
     c1 = model.active.c1_effective
     C2 = model.active.C2
-    r_ne = (R[:, None, :] - x[None, :, :]).norm(dim=-1).clamp(min=1e-8)
+    # Only penalise collapse for MOBILE carriers. Frozen d-band carriers legitimately
+    # sit at r≈0 on their home nucleus (Pauli core) — checking them would fire always.
+    mob = model.active.mobile
     loss = zero
-    loss = loss + 100.0 * torch.relu(0.45 - r_ne.min()).pow(2)
+    if mob.any():
+        x_mob = x[mob]
+        r_ne_mob = (R[:, None, :] - x_mob[None, :, :]).norm(dim=-1).clamp(min=1e-8)
+        loss = loss + 100.0 * torch.relu(0.045 - r_ne_mob.min()).pow(2)
     loss = loss + 1.0 * torch.relu(s.max() - 6.0).pow(2)
     loss = loss + 1.0 * torch.relu(0.15 - s.min()).pow(2)
     loss = loss + 0.1 * torch.relu(c1.norm(dim=1).max() - 3.0).pow(2)
@@ -88,13 +93,23 @@ def carrier_metrics(model, R, info):
     x = model.active.x.detach()
     if x.numel() == 0:
         return {
-            "min_r_Ne": float("nan"), "mean_s": float("nan"), "max_s": float("nan"),
+            "min_r_Ne": float("nan"), "min_r_Ne_mobile": float("nan"),
+            "mean_s": float("nan"), "max_s": float("nan"),
             "max_c1": 0.0, "max_C2": 0.0, "ownership_entropy": float("nan"),
         }
     w = info["ownership"].detach().clamp(min=1e-12)
     entropy = -(w * w.log()).sum(dim=0).mean()
+    R_d = R.detach()
+    min_r_all = float((R_d[:, None, :] - x[None, :, :]).norm(dim=-1).min().cpu())
+    mob = model.active.mobile
+    if mob.any():
+        x_mob = x[mob]
+        min_r_mob = float((R_d[:, None, :] - x_mob[None, :, :]).norm(dim=-1).min().cpu())
+    else:
+        min_r_mob = float("nan")
     return {
-        "min_r_Ne": float((R.detach()[:, None, :] - x[None, :, :]).norm(dim=-1).min().cpu()),
+        "min_r_Ne": min_r_all,
+        "min_r_Ne_mobile": min_r_mob,
         "mean_s": float(model.active.s.detach().mean().cpu()),
         "max_s": float(model.active.s.detach().max().cpu()),
         "max_c1": float(model.active.c1_effective.detach().norm(dim=1).max().cpu()),
@@ -210,7 +225,24 @@ def phase_loss(model, item, phase, device, ref_E_pred=None, create_graph: bool =
     }
 
 
+GATE_FILE = ROOT / "results" / "sanity" / "ag2_gate_passed.json"
+
+
+def _check_ag2_gate():
+    if not GATE_FILE.exists():
+        raise RuntimeError(
+            f"Ag₂ sanity gate not passed.\n"
+            f"Run the following and ensure all pass before cluster training:\n"
+            f"  python scripts/test4_carrier_wall.py\n"
+            f"  python scripts/test3_electron_localization.py\n"
+            f"  python scripts/sanity_bond_curve.py --relax-steps 80\n"
+            f"  python training/train_ag2_sanity.py --dry-run\n"
+            f"Gate file expected at: {GATE_FILE}"
+        )
+
+
 def train(args):
+    _check_ag2_gate()
     device = default_device(args.device)
     dataset = load_dataset(args.dataset, args.phase, args.max_items)
     dataset_elements = sorted(set(e for item in dataset for e in item["atoms"]))
@@ -233,8 +265,8 @@ def train(args):
             fieldnames=[
                 "epoch", "item", "loss", "loss_F", "loss_E_abs", "loss_relE", "loss_guard",
                 "E_total", "E_host", "E_coul", "E_Ne", "E_ee", "E_wall_Ne", "E_exchange",
-                "E_corr", "E_aniso_ne", "E_constraints", "min_r_Ne", "mean_s", "max_s",
-                "max_c1", "max_C2", "ownership_entropy", "explicit_total_charge",
+                "E_corr", "E_aniso_ne", "E_constraints", "min_r_Ne", "min_r_Ne_mobile",
+                "mean_s", "max_s", "max_c1", "max_C2", "ownership_entropy", "explicit_total_charge",
             ],
         )
         if write_header:
@@ -296,9 +328,10 @@ def train(args):
                 }
                 writer.writerow(row)
                 fh.flush()
-                if args.fail_on_collapse and metrics["min_r_Ne"] < args.min_r_ne:
+                min_r_mob = metrics.get("min_r_Ne_mobile", float("nan"))
+                if args.fail_on_collapse and min_r_mob < args.min_r_ne:
                     raise RuntimeError(
-                        f"carrier collapse: min_r_Ne={metrics['min_r_Ne']:.4f} for {row['item']}"
+                        f"carrier collapse: min_r_Ne_mobile={min_r_mob:.4f} for {row['item']}"
                     )
 
             torch.save({

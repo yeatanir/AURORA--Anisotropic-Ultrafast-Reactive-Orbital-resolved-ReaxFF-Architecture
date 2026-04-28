@@ -1,0 +1,66 @@
+Ag₂ bond-curve sanity report
+  Mode: AURORA-only (no DFT data)
+  relax_steps=80  lr=0.005
+================================================================================
+
+── Ag₂ neutral (charge=+0) ──────────────────────────────────────
+   R(Å)    E_AURORA(kcal)    ΔE_rel  observables
+   2.20         382012.38    +11.03
+  min_r_mob=0.059  s_cond=1.652  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-271330  E_wall_Ne=+558259  E_kin_width=+4769  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   2.50         382001.34     +0.00
+  min_r_mob=0.052  s_cond=1.694  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-267002  E_wall_Ne=+558240  E_kin_width=+4768  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   2.70         382001.38     +0.03
+  min_r_mob=0.048  s_cond=1.722  s_inj=--  Q=[-0.000,-0.000]  E_Ne=-264645  E_wall_Ne=+558237  E_kin_width=+4768  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   2.90         382003.09     +1.75
+  min_r_mob=0.046  s_cond=1.751  s_inj=--  Q=[-0.000,+0.000]  E_Ne=-262608  E_wall_Ne=+558236  E_kin_width=+4768  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   3.20         382006.09     +4.75
+  min_r_mob=0.043  s_cond=1.805  s_inj=--  Q=[-0.000,+0.000]  E_Ne=-260028  E_wall_Ne=+558237  E_kin_width=+4767  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   3.60         382008.84     +7.50
+  min_r_mob=0.036  s_cond=1.970  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-257257  E_wall_Ne=+558242  E_kin_width=+4766  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   4.20         382010.72     +9.38
+  min_r_mob=0.029  s_cond=2.199  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-254083  E_wall_Ne=+558246  E_kin_width=+4764  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+
+── Ag₂ anion (charge=-1) ──────────────────────────────────────
+   R(Å)    E_AURORA(kcal)    ΔE_rel  observables
+   2.20         385842.22  +3558.84
+  min_r_mob=0.075  s_cond=1.653  s_inj=1.663  Q=[-0.474,-0.526]  E_Ne=-277842  E_wall_Ne=+562148  E_kin_width=+4774  E_exchange=+24  E_corr=-0  E_aniso_ne=-1
+   2.50         384756.88  +2473.50
+  min_r_mob=0.067  s_cond=1.690  s_inj=1.681  Q=[-0.474,-0.526]  E_Ne=-272763  E_wall_Ne=+561028  E_kin_width=+4774  E_exchange=+23  E_corr=-0  E_aniso_ne=-1
+   2.70         384177.81  +1894.44
+  min_r_mob=0.064  s_cond=1.712  s_inj=1.694  Q=[-0.474,-0.526]  E_Ne=-269986  E_wall_Ne=+560433  E_kin_width=+4773  E_exchange=+22  E_corr=-0  E_aniso_ne=-1
+   2.90         383702.19  +1418.81
+  min_r_mob=0.061  s_cond=1.730  s_inj=1.708  Q=[-0.474,-0.526]  E_Ne=-267589  E_wall_Ne=+559948  E_kin_width=+4773  E_exchange=+21  E_corr=-0  E_aniso_ne=-1
+   3.20         383155.28   +871.91
+  min_r_mob=0.058  s_cond=1.740  s_inj=1.729  Q=[-0.475,-0.525]  E_Ne=-264549  E_wall_Ne=+559390  E_kin_width=+4773  E_exchange=+20  E_corr=-0  E_aniso_ne=-1
+   3.60         382668.88   +385.50
+  min_r_mob=0.060  s_cond=1.666  s_inj=1.759  Q=[-0.475,-0.525]  E_Ne=-261264  E_wall_Ne=+558890  E_kin_width=+4773  E_exchange=+20  E_corr=-0  E_aniso_ne=-1
+   4.20         382283.38     +0.00
+  min_r_mob=0.047  s_cond=1.903  s_inj=1.805  Q=[-0.475,-0.525]  E_Ne=-257533  E_wall_Ne=+558508  E_kin_width=+4771  E_exchange=+19  E_corr=-0  E_aniso_ne=-1
+
+── Ag₂ cation (charge=+1) ──────────────────────────────────────
+   R(Å)    E_AURORA(kcal)    ΔE_rel  observables
+   2.40         382002.88     +1.88
+  min_r_mob=0.053  s_cond=1.680  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-268328  E_wall_Ne=+558244  E_kin_width=+4769  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   2.60         382001.00     +0.00
+  min_r_mob=0.050  s_cond=1.708  s_inj=--  Q=[-0.000,+0.000]  E_Ne=-265778  E_wall_Ne=+558237  E_kin_width=+4768  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   2.80         382002.12     +1.12
+  min_r_mob=0.047  s_cond=1.737  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-263591  E_wall_Ne=+558236  E_kin_width=+4768  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   3.10         382005.16     +4.16
+  min_r_mob=0.044  s_cond=1.784  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-260833  E_wall_Ne=+558237  E_kin_width=+4767  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+   3.60         382008.84     +7.84
+  min_r_mob=0.036  s_cond=1.970  s_inj=--  Q=[+0.000,+0.000]  E_Ne=-257257  E_wall_Ne=+558242  E_kin_width=+4766  E_exchange=+18  E_corr=-0  E_aniso_ne=-1
+
+── Electron affinity  EA = E(neutral) - E(anion) ──────────────────────────
+   R(Å)   EA_AURORA(kcal)  sign_check
+   2.20          -3829.84  NEGATIVE
+   2.50          -2755.53  NEGATIVE
+   2.70          -2176.44  NEGATIVE
+   2.90          -1699.09  NEGATIVE
+   3.20          -1149.19  NEGATIVE
+   3.60           -660.03  NEGATIVE
+   4.20           -272.66  NEGATIVE
+
+── Smoothness check (max |ΔE_rel step| should be < 50 kcal/mol) ──────────
+  neutral : max step = 11.03 kcal/mol  [OK]
+  anion   : max step = 1085.34 kcal/mol  [ROUGH]
+  cation  : max step = 3.69 kcal/mol  [OK]

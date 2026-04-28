@@ -49,6 +49,10 @@ def make_parameter_groups(model, phase: int):
         model.coulomb.raw_wall_A,
         model.coulomb.raw_wall_B,
     ]
+    coulomb_wall_scales = [
+        model.coulomb.raw_ws_mobile,
+        model.coulomb.raw_ws_injected,
+    ]
     overlap_core = [
         model.overlap.w_s,
         model.overlap.w_p,
@@ -83,6 +87,7 @@ def make_parameter_groups(model, phase: int):
         add("host_angle", host_angle, 2e-4)
         add("host_safe", host_safe, 1e-4)
     elif phase == 2:
+        add("coulomb_wall_scales", coulomb_wall_scales, 5e-4)
         add("coulomb_core", coulomb_core, 2e-4)
         add("core_widths", core_widths_params, 2e-4)
         add("overlap_core", overlap_core, 5e-4)

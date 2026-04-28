@@ -20,7 +20,9 @@ class CarrierInitialization:
     lmax: torch.Tensor
     loc: torch.Tensor
     mobile: torch.Tensor
-    spin: torch.Tensor   # [Ne] — values +1 or -1; physically assigned, not index-generated
+    spin: torch.Tensor       # [Ne] — values +1 or -1; physically assigned
+    wall_scale: torch.Tensor # [Ne] — per-carrier wall amplitude scaling factor:
+                             #   d_band: 1.0, conduction/donor: 0.02, injected: 0.002
     names: List[str]
     metadata: List[Dict[str, Any]]
 
@@ -37,7 +39,8 @@ def _as_tensor(values, *, dtype, device):
     return torch.tensor(values, dtype=dtype, device=device)
 
 
-def _append_carrier(rows, owner, name, charge, s0, lmax, loc, mobile, pos, spin):
+def _append_carrier(rows, owner, name, charge, s0, lmax, loc, mobile, pos, spin,
+                    wall_scale: float = 1.0):
     rows.append({
         "owner_atom": int(owner),
         "name": str(name),
@@ -48,6 +51,7 @@ def _append_carrier(rows, owner, name, charge, s0, lmax, loc, mobile, pos, spin)
         "mobile": bool(mobile),
         "x0": pos,
         "spin": int(spin),
+        "wall_scale": float(wall_scale),
     })
 
 
@@ -119,6 +123,7 @@ def initialize_carriers(
                 rows, owner, c.get("name", "custom"), c.get("charge", -1.0),
                 c.get("s0", 1.0), c.get("lmax", 0), c.get("loc", 0.1),
                 c.get("mobile", True), pos, spin=sp,
+                wall_scale=float(c.get("wall_scale", 1.0)),
             )
     else:
         for i, el in enumerate(elements):
@@ -127,11 +132,11 @@ def initialize_carriers(
                 if key in {"Au", "Ag"}:
                     Z[i] = 1.0
                     _append_carrier(rows, i, "conduction", -1.0, 2.2, 1, 0.02, True,
-                                    R[i] + jitter(0.15), spin=alt_spin())
+                                    R[i] + jitter(0.15), spin=alt_spin(), wall_scale=0.02)
                 elif key == "Li":
                     Z[i] = 1.0
                     _append_carrier(rows, i, "donor", -1.0, 1.8, 0, 0.04, True,
-                                    R[i] + jitter(0.12), spin=alt_spin())
+                                    R[i] + jitter(0.12), spin=alt_spin(), wall_scale=0.02)
                 elif key in {"Li+"}:
                     Z[i] = 1.0
             elif mode == "metal-explicit":
@@ -139,30 +144,32 @@ def initialize_carriers(
                     Z[i] = 11.0
                     # d_band_1 always spin-up, d_band_2 always spin-down per atom.
                     _append_carrier(rows, i, "d_band_1", -5.0, 0.55, 2, 2.0, False,
-                                    R[i] + jitter(0.03), spin=1)
+                                    R[i] + jitter(0.03), spin=1, wall_scale=1.0)
                     _append_carrier(rows, i, "d_band_2", -5.0, 0.55, 2, 2.0, False,
-                                    R[i] + jitter(0.03), spin=-1)
+                                    R[i] + jitter(0.03), spin=-1, wall_scale=1.0)
                     _append_carrier(rows, i, "conduction", -1.0, 2.2, 1, 0.02, True,
-                                    R[i] + jitter(0.15), spin=alt_spin())
+                                    R[i] + jitter(0.15), spin=alt_spin(), wall_scale=0.15)
             elif mode == "full-valence-debug":
                 valence = {"H": 1, "C": 4, "N": 5, "O": 6, "F": 7, "Si": 4, "Au": 11, "Ag": 11, "Li": 1}
                 n = valence.get(key, 0)
                 Z[i] = float(n)
                 for j in range(n):
                     _append_carrier(rows, i, f"debug_valence_{j+1}", -1.0, 0.9, 0, 0.5, False,
-                                    R[i] + jitter(0.05), spin=alt_spin())
+                                    R[i] + jitter(0.05), spin=alt_spin(), wall_scale=1.0)
 
     center = R.mean(dim=0)
     for j in range(int(injected_electrons)):
         # In deterministic mode, place at exact midpoint with no jitter so symmetric
         # molecules (Ag2, Au2) start with a fully symmetric carrier distribution.
         pos = center if deterministic else center + jitter(0.5)
+        # ws=0.25: the midpoint is a stable equilibrium only when wall d²E/dz² >
+        # |Coulomb d²E/dz²| at r/2; analysis gives ws > 0.22 for Ag₂ geometry.
         _append_carrier(rows, -1, f"injected_electron_{j+1}", -1.0, 2.5, 1, 0.0, True,
-                        pos, spin=alt_spin())
+                        pos, spin=alt_spin(), wall_scale=0.25)
     for j in range(int(injected_holes)):
         pos = center if deterministic else center + jitter(0.5)
         _append_carrier(rows, -1, f"injected_hole_{j+1}", +1.0, 2.5, 1, 0.0, True,
-                        pos, spin=alt_spin())
+                        pos, spin=alt_spin(), wall_scale=0.25)
 
     if rows:
         x0 = torch.stack([r["x0"] for r in rows], dim=0)
@@ -177,6 +184,7 @@ def initialize_carriers(
             if sv not in (1, -1):
                 raise ValueError(f"spin must be +1 or -1, got {sv}")
         spin = _as_tensor(spin_vals, dtype=torch.long, device=device)
+        wall_scale = _as_tensor([r["wall_scale"] for r in rows], dtype=dtype, device=device)
         names = [r["name"] for r in rows]
     else:
         x0 = torch.empty((0, 3), dtype=dtype, device=device)
@@ -187,9 +195,11 @@ def initialize_carriers(
         loc = torch.empty((0,), dtype=dtype, device=device)
         mobile = torch.empty((0,), dtype=torch.bool, device=device)
         spin = torch.empty((0,), dtype=torch.long, device=device)
+        wall_scale = torch.empty((0,), dtype=dtype, device=device)
         names = []
 
-    return CarrierInitialization(x0, q, s0, Z, owner, lmax, loc, mobile, spin, names, rows)
+    return CarrierInitialization(x0, q, s0, Z, owner, lmax, loc, mobile, spin,
+                                 wall_scale, names, rows)
 
 
 class AuroraActiveSpace(nn.Module):
@@ -217,6 +227,7 @@ class AuroraActiveSpace(nn.Module):
         self.register_buffer("loc", init.loc.clone())
         self.register_buffer("mobile", init.mobile.clone())
         self.register_buffer("spin", init.spin.clone())
+        self.register_buffer("wall_scale", init.wall_scale.clone())
         self.names = list(init.names)
         self.metadata = list(init.metadata)
 

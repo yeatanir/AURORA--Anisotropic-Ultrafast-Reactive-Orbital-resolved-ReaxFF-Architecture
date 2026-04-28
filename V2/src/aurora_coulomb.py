@@ -55,6 +55,11 @@ class AuroraCoulomb(nn.Module):
         self.raw_gamma_ee = nn.Parameter(inv_softplus(torch.tensor(gamma_ee, **kwargs)))
         self.raw_wall_A = nn.Parameter(inv_softplus(torch.full((n,), wall_A_default, **kwargs)))
         self.raw_wall_B = nn.Parameter(inv_softplus(torch.full((n,), wall_B_default, **kwargs)))
+        # Class-level wall scale multipliers (trainable in Phase A of Ag2 sanity trainer).
+        # They multiply the per-carrier wall_scale buffer: d-band carriers always use
+        # wall_scale=1.0 and are unaffected; mobile/injected use 0.02/0.002.
+        self.raw_ws_mobile   = nn.Parameter(inv_softplus(torch.tensor(1.0, **kwargs)))
+        self.raw_ws_injected = nn.Parameter(inv_softplus(torch.tensor(1.0, **kwargs)))
         # Create own raw_s_core only when no shared core_widths is provided.
         if core_widths is None:
             self.raw_s_core = nn.Parameter(inv_softplus(torch.full((n,), s_core_default, **kwargs)))
@@ -89,7 +94,8 @@ class AuroraCoulomb(nn.Module):
                 x: torch.Tensor,
                 s: torch.Tensor,
                 Z_coul: torch.Tensor,
-                q: torch.Tensor) -> Dict[str, torch.Tensor]:
+                q: torch.Tensor,
+                wall_scale: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
         zero = R.sum() * 0.0
         N = R.shape[0]
         Ne = x.shape[0]
@@ -107,18 +113,46 @@ class AuroraCoulomb(nn.Module):
             E_Ne = K_COULOMB * (Z_coul[:, None] * q[None, :] / shielded_radius(r_ne, self.gamma_ne)).sum()
             s_core = self.s_core.to(R.device, R.dtype)
             denom = s[None, :].pow(2) + s_core[:, None].pow(2)
-            # Scale wall by Z_coul[I] * |q[α]| so the barrier auto-adjusts to the
-            # actual Coulomb strength at every nucleus-carrier pair.  wall_A is now
-            # a dimensionless amplitude (default 2500) rather than an absolute energy.
+
+            # Effective per-carrier wall scale:
+            #   wall_scale buffer encodes carrier class (d=1.0, mobile=0.02, inj=0.002)
+            #   multiplied by trainable class-level multipliers (raw_ws_mobile/injected).
+            # Threshold: ws >= 0.5 → d-band, 0.005 <= ws < 0.5 → mobile, < 0.005 → injected
+            if wall_scale is None:
+                ws = torch.ones(Ne, dtype=R.dtype, device=R.device)
+            else:
+                ws = wall_scale.to(R.device, R.dtype)
+                ws_m = F.softplus(self.raw_ws_mobile)
+                ws_i = F.softplus(self.raw_ws_injected)
+                is_mobile   = (ws >= 0.005) & (ws < 0.5)
+                is_injected = ws < 0.005
+                ws = ws * torch.where(is_injected, ws_i,
+                           torch.where(is_mobile,   ws_m,
+                                       torch.ones_like(ws)))
+
             wall = (self.wall_A.to(R.device, R.dtype)[:, None]
                     * Z_coul.abs().to(R.dtype)[:, None]
                     * q.abs().to(R.dtype)[None, :]
+                    * ws[None, :]
                     * torch.exp(-self.wall_B.to(R.device, R.dtype)[:, None]
                                 * r_ne.pow(2) / denom.clamp(min=1e-8)))
             E_wall_Ne = wall.sum()
+
+            # Split breakdown by carrier class for diagnostics.
+            if wall_scale is not None:
+                ws_raw = wall_scale.to(R.device, R.dtype)
+                d_mask   = (ws_raw >= 0.5)[None, :]
+                mob_mask = ((ws_raw >= 0.005) & (ws_raw < 0.5))[None, :]
+                inj_mask = (ws_raw < 0.005)[None, :]
+                E_wall_d        = (wall * d_mask).sum()
+                E_wall_mobile   = (wall * mob_mask).sum()
+                E_wall_injected = (wall * inj_mask).sum()
+            else:
+                E_wall_d = E_wall_mobile = E_wall_injected = zero
         else:
             E_Ne = zero
             E_wall_Ne = zero
+            E_wall_d = E_wall_mobile = E_wall_injected = zero
 
         if Ne > 1:
             _, r_ee = pairwise_vectors(x, x)
@@ -135,4 +169,7 @@ class AuroraCoulomb(nn.Module):
             "E_Ne": E_Ne,
             "E_ee": E_ee,
             "E_wall_Ne": E_wall_Ne,
+            "E_wall_d": E_wall_d,
+            "E_wall_mobile": E_wall_mobile,
+            "E_wall_injected": E_wall_injected,
         }

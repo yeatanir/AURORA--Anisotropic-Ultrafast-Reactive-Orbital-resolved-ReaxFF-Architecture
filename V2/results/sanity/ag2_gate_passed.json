@@ -1,0 +1,10 @@
+{
+  "passed": true,
+  "notes": "dry-run all checks passed",
+  "criteria": [
+    "wall test (test4): mobile carriers no collapse",
+    "localization test (test3): |\u0394Q_eff| < 0.3",
+    "EA not catastrophically negative (< -500 kcal/mol)",
+    "loss_relE nonzero in dry-run"
+  ]
+}

@@ -115,7 +115,8 @@ class AuroraNet(nn.Module):
         w = overlap_info["ownership"]
         val_info = self.valence(active.q, w)
         E_host, host_info = self.host.forward_lite(R, valence_shift=val_info["valence_shift"], debug=debug)
-        coul_info = self.coulomb(R, active.x, s, self.Z_coul.to(R.device, R.dtype), active.q)
+        coul_info = self.coulomb(R, active.x, s, self.Z_coul.to(R.device, R.dtype), active.q,
+                                wall_scale=active.wall_scale)
         con_info = self.constraints(
             R,
             active.x,
@@ -158,6 +159,9 @@ class AuroraNet(nn.Module):
             "E_Ne": coul_info["E_Ne"],
             "E_ee": coul_info["E_ee"],
             "E_wall_Ne": coul_info["E_wall_Ne"],
+            "E_wall_d": coul_info["E_wall_d"],
+            "E_wall_mobile": coul_info["E_wall_mobile"],
+            "E_wall_injected": coul_info["E_wall_injected"],
             "E_exchange": overlap_info["E_exchange"],
             "E_corr": overlap_info["E_corr"],
             "E_signed_bonding": overlap_info["E_signed_bonding"],
