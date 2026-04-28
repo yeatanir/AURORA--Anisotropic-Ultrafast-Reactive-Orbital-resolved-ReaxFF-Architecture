@@ -280,6 +280,21 @@ W_EA = 1.0 / 100.0 ** 2      # weight for EA loss: unit error ≈ 100 kcal/mol
 W_IP = 1.0 / 300.0 ** 2      # weight for IP loss: unit error ≈ 300 kcal/mol
 
 
+def _guard_weight(epoch: int) -> float:
+    """Anneal guard-loss weight so physics signal dominates in later epochs.
+
+    Early epochs: guard = 1.0 — prevents carrier collapse during exploration.
+    Mid epochs:   guard = 0.1 — guard still active but physics can correct.
+    Late epochs:  guard = 0.01 — physics dominates; guard is a soft safety rail.
+    """
+    if epoch < 100:
+        return 1.0
+    elif epoch < 300:
+        return 0.1
+    else:
+        return 0.01
+
+
 # ─── training loop ────────────────────────────────────────────────────────────
 
 def _eval_ea_ip(carried_state, phase, relax_steps, lr_relax, device,
@@ -558,6 +573,9 @@ def run_phase_dft_joint(
     log_path: Path = None,
     ea_tol: float = None,
     ip_tol: float = None,
+    debug_grad: str = None,
+    allow_large_step: bool = False,
+    freeze_guard_after: int = None,
 ):
     """Joint EA/IP trainer: all three charge states trained in one step.
 
@@ -656,11 +674,76 @@ def run_phase_dft_joint(
                     + guard_loss(model_cat, R_cat, info_cat))
         # Secondary sign penalty: weakly push EA>0 and IP>0 even before main loss converges.
         loss_sign  = 0.1 * torch.relu(-EA).pow(2) + 0.01 * torch.relu(-IP).pow(2)
-        loss       = loss_ea + loss_ip + loss_guard + loss_sign
+
+        # Guard weight: anneal from 1.0 → 0.1 → 0.01 so physics signal
+        # can dominate in later epochs without dropping guard entirely.
+        w_guard = _guard_weight(epoch)
+        if freeze_guard_after is not None and epoch >= freeze_guard_after:
+            loss_guard_term = loss_guard.detach()
+        else:
+            loss_guard_term = w_guard * loss_guard
+
+        loss = loss_ea + loss_ip + loss_guard_term + loss_sign
 
         if not torch.isfinite(loss):
             print(f"  epoch {epoch:3d}: non-finite loss — skipping parameter update")
             continue
+
+        # ── Debug: separate grad-norm measurement (epoch 0, debug mode only) ──
+        # guard_loss is computed from relaxed carrier positions (requires_grad=False),
+        # so it has no grad_fn and contributes ZERO gradient to global params.
+        # This is confirmed by attempting backward — the graph is empty for guard.
+        # We measure grad_norm_eaip directly; guard's gradient contribution is 0.
+        _grad_norm_guard = _grad_norm_eaip = None
+        if debug_grad is not None and epoch == 0:
+            def _collect_norm(scalar_loss):
+                """Backward on scalar_loss; return grad norm over trainable params.
+                Returns 0.0 if scalar_loss has no grad_fn (constant w.r.t. params)."""
+                if scalar_loss.grad_fn is None:
+                    return 0.0
+                for _m in (model0, model_an, model_cat):
+                    for _p in _m.parameters():
+                        if _p.grad is not None:
+                            _p.grad.zero_()
+                scalar_loss.backward(retain_graph=True)
+                _gs = {}
+                for _m in (model0, model_an, model_cat):
+                    for _n, _p in _m.named_parameters():
+                        if _p.requires_grad and _p.grad is not None:
+                            _g = _p.grad.detach().cpu()
+                            _gs[_n] = _gs.get(_n, torch.zeros_like(_g)) + _g
+                return float(torch.sqrt(sum(g.pow(2).sum() for g in _gs.values()))) if _gs else 0.0
+
+            _grad_norm_guard = _collect_norm(w_guard * loss_guard)
+            _grad_norm_eaip  = _collect_norm(loss_ea + loss_ip)
+            # Zero grads before the actual backward below
+            for _m in (model0, model_an, model_cat):
+                for _p in _m.parameters():
+                    if _p.grad is not None:
+                        _p.grad.zero_()
+
+            guard_has_grad = (w_guard * loss_guard).grad_fn is not None
+            print(f"\n  [grad-norm split]")
+            print(f"    loss_guard (w={w_guard})      = {float(loss_guard.detach()):.6f}  "
+                  f"has_grad_fn={guard_has_grad}")
+            print(f"    loss_ea + loss_ip       = {float((loss_ea + loss_ip).detach()):.6f}")
+            print(f"    grad_norm_guard         = {_grad_norm_guard:.4e}  "
+                  f"(0 means guard gradient is ZERO — carrier positions frozen)")
+            print(f"    grad_norm_eaip          = {_grad_norm_eaip:.4e}")
+            if _grad_norm_eaip > 0:
+                print(f"    effective ratio         = guard/eaip = "
+                      f"{_grad_norm_guard / _grad_norm_eaip:.2f}×  "
+                      f"(w_guard = {w_guard})")
+
+        # ── Late-epoch guard dominance warning (every 50 epochs after 300) ────
+        if epoch >= 300 and epoch % 50 == 0:
+            eaip_val  = float((loss_ea + loss_ip).detach())
+            guard_val = float(loss_guard_term.detach())
+            ratio = guard_val / (eaip_val + 1e-12)
+            if ratio > 10.0:
+                print(f"  WARNING epoch {epoch}: guard/eaip loss-value ratio = {ratio:.1f} "
+                      f"(guard={guard_val:.4e}  eaip={eaip_val:.4e}) — "
+                      f"guard loss large but note: guard gradient is zero (carrier positions frozen)")
 
         # ── Step 5: single backward pass ──────────────────────────────────────
         loss.backward()
@@ -676,6 +759,25 @@ def run_phase_dft_joint(
                     else:
                         grad_by_name[name] = g.clone()
 
+        # ── Grad audit: capture pre-clip values (epoch 0 only) ────────────────
+        _dbg_name = None
+        _dbg_raw_before = _dbg_gamma_before = _dbg_acc_grad = None
+        if debug_grad is not None and epoch == 0:
+            matches = [n for n in grad_by_name if debug_grad in n]
+            if not matches:
+                print(f"\n  [grad-audit] WARNING: no param matching '{debug_grad}' "
+                      f"in grad_by_name. Available: {list(grad_by_name)}")
+            else:
+                _dbg_name = matches[0]
+                _dbg_raw_before = float(carried_state[_dbg_name])
+                _dbg_gamma_before = float(torch.nn.functional.softplus(
+                    carried_state[_dbg_name].float()))
+                _dbg_acc_grad = float(grad_by_name[_dbg_name].sum())
+                print(f"\n  ── grad audit: {_dbg_name} ─────────────────────────────────────────")
+                print(f"  [1] raw before          : {_dbg_raw_before:+.8f}")
+                print(f"  [2] softplus before     : {_dbg_gamma_before:.10f}")
+                print(f"  [3] accumulated grad    : {_dbg_acc_grad:+.6e}  (3 models summed)")
+
         # ── Step 7: clip global gradient norm ─────────────────────────────────
         if grad_by_name:
             total_norm = torch.sqrt(
@@ -684,6 +786,15 @@ def run_phase_dft_joint(
             clip_coef = min(1.0, MAX_GRAD_NORM / (total_norm + 1e-8))
         else:
             clip_coef = 1.0
+
+        # ── Grad audit: print norm + clip after step 7 ────────────────────────
+        if _dbg_name is not None:
+            _lr_dbg = LR_BY_PARAM.get(_dbg_name, 1e-5)
+            _clipped_step = _lr_dbg * clip_coef * _dbg_acc_grad
+            print(f"  [4] total grad norm     : {total_norm:.6e}")
+            print(f"  [5] clip_coef           : {clip_coef:.6e}")
+            print(f"  [6] LR for param        : {_lr_dbg:.2e}")
+            print(f"  [6] clipped step (lr×coef×grad): {_clipped_step:+.6e}")
 
         # ── Step 8: manual SGD update ─────────────────────────────────────────
         new_state = {}
@@ -698,9 +809,34 @@ def run_phase_dft_joint(
                 new_state[name] = val
         carried_state = new_state
 
+        # ── Grad audit: print raw/gamma after SGD step ────────────────────────
+        if _dbg_name is not None:
+            _dbg_raw_after = float(carried_state[_dbg_name])
+            _dbg_gamma_after = float(torch.nn.functional.softplus(
+                carried_state[_dbg_name].float()))
+            _dbg_raw_delta = abs(_dbg_raw_after - _dbg_raw_before)
+            print(f"  [7] raw after           : {_dbg_raw_after:+.8f}")
+            print(f"  [8] softplus after      : {_dbg_gamma_after:.10f}")
+            print(f"      |Δraw|              : {_dbg_raw_delta:.6e}")
+            if not allow_large_step:
+                assert _dbg_raw_delta < 0.1, (
+                    f"|Δraw_{debug_grad}| = {_dbg_raw_delta:.4f} > 0.1 — "
+                    f"clipping may be broken. Pass --allow-large-step to skip."
+                )
+
         # ── Step 9: consistent physical evaluation ────────────────────────────
         phys = evaluate_ag2_physics(carried_state, phase, device, records,
                                      min(relax_steps, 40), lr_relax)
+
+        # ── Grad audit: EA/IP before→after ────────────────────────────────────
+        if _dbg_name is not None and epoch == 0:
+            print(f"  [9] EA before → after   : {phys0['EA']:+.4f} → {phys['EA']:+.4f}"
+                  f"  (Δ = {phys['EA'] - phys0['EA']:+.5f})")
+            print(f"  [9] IP before → after   : {phys0['IP']:+.4f} → {phys['IP']:+.4f}"
+                  f"  (Δ = {phys['IP'] - phys0['IP']:+.5f})")
+            if checkpoint:
+                print(f"      [checkpoint save suppressed in --debug-grad mode]")
+            print(f"  ── end grad audit ─────────────────────────────────────────────────\n")
 
         print(f"  {epoch:5d}  {phys['EA']:+10.3f}  {phys['IP']:+10.3f}"
               f"  {phys['EA_error']:+10.3f}  {phys['IP_error']:+10.3f}"
@@ -745,7 +881,7 @@ def run_phase_dft_joint(
             })
             log_fh.flush()
 
-        if checkpoint:
+        if checkpoint and debug_grad is None:
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             torch.save({
                 "phase": phase, "epoch": epoch,
@@ -870,6 +1006,12 @@ def main():
                         help="Stop when |EA - target| < this value (kcal/mol)")
     parser.add_argument("--early-stop-ip", type=float, default=None,
                         help="Stop when |IP - target| < this value (kcal/mol)")
+    parser.add_argument("--debug-grad", default=None,
+                        help="Print gradient audit for params matching this substring (epoch 0 only; skips checkpoint save)")
+    parser.add_argument("--allow-large-step", action="store_true",
+                        help="Skip |Δraw| < 0.1 assertion during --debug-grad")
+    parser.add_argument("--freeze-guard-after", type=int, default=None,
+                        help="Detach guard loss (stop its gradient) after this epoch")
     parser.add_argument("--write-gate", action="store_true",
                         help="Write gate file if all criteria pass")
     parser.add_argument("--reset", action="store_true",
@@ -923,6 +1065,9 @@ def main():
                 log_path=ROOT / args.log,
                 ea_tol=args.early_stop_ea,
                 ip_tol=args.early_stop_ip,
+                debug_grad=args.debug_grad,
+                allow_large_step=args.allow_large_step,
+                freeze_guard_after=args.freeze_guard_after,
             )
         else:
             carried_state = run_phase(
