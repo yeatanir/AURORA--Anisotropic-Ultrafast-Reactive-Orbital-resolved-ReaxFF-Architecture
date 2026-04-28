@@ -115,17 +115,18 @@ class AuroraCoulomb(nn.Module):
             denom = s[None, :].pow(2) + s_core[:, None].pow(2)
 
             # Effective per-carrier wall scale:
-            #   wall_scale buffer encodes carrier class (d=1.0, mobile=0.02, inj=0.002)
+            #   wall_scale buffer encodes carrier class:
+            #     d-band: 1.0, mobile/conduction: 0.15, injected e⁻/h⁺: 0.25
             #   multiplied by trainable class-level multipliers (raw_ws_mobile/injected).
-            # Threshold: ws >= 0.5 → d-band, 0.005 <= ws < 0.5 → mobile, < 0.005 → injected
+            # Threshold: ws >= 0.5 → d-band, 0.20 <= ws < 0.5 → injected, else → mobile
             if wall_scale is None:
                 ws = torch.ones(Ne, dtype=R.dtype, device=R.device)
             else:
                 ws = wall_scale.to(R.device, R.dtype)
                 ws_m = F.softplus(self.raw_ws_mobile)
                 ws_i = F.softplus(self.raw_ws_injected)
-                is_mobile   = (ws >= 0.005) & (ws < 0.5)
-                is_injected = ws < 0.005
+                is_injected = (ws >= 0.20) & (ws < 0.5)
+                is_mobile   = (ws >= 0.005) & (ws < 0.20)
                 ws = ws * torch.where(is_injected, ws_i,
                            torch.where(is_mobile,   ws_m,
                                        torch.ones_like(ws)))
@@ -142,8 +143,8 @@ class AuroraCoulomb(nn.Module):
             if wall_scale is not None:
                 ws_raw = wall_scale.to(R.device, R.dtype)
                 d_mask   = (ws_raw >= 0.5)[None, :]
-                mob_mask = ((ws_raw >= 0.005) & (ws_raw < 0.5))[None, :]
-                inj_mask = (ws_raw < 0.005)[None, :]
+                mob_mask = ((ws_raw >= 0.005) & (ws_raw < 0.20))[None, :]
+                inj_mask = ((ws_raw >= 0.20) & (ws_raw < 0.5))[None, :]
                 E_wall_d        = (wall * d_mask).sum()
                 E_wall_mobile   = (wall * mob_mask).sum()
                 E_wall_injected = (wall * inj_mask).sum()

@@ -70,8 +70,11 @@ def build_ag2(r: float, charge: int, device):
     R = R.to(device)
     elements = ["Ag", "Ag"]
     injected = max(0, -charge)
+    holes    = max(0,  charge)
     init = initialize_carriers(elements, R, mode="metal-explicit",
-                               injected_electrons=injected, deterministic=True)
+                               injected_electrons=injected,
+                               injected_holes=holes,
+                               deterministic=True)
     at = torch.zeros(2, dtype=torch.long, device=device)
     host = AuroraHostLattice(
         1, at,
@@ -250,29 +253,68 @@ def load_orca_dataset(orca_root: Path):
         return None
 
 
-# ─── training loop ─────────────────────────────────���──────────────────────────
+# ─── joint-trainer constants ─────────────────────────────────────────────────
+
+# Per-parameter SGD learning rates for run_phase_dft_joint.
+# Keys match names returned by model.named_parameters().
+LR_BY_PARAM = {
+    "coulomb.raw_ws_mobile":   1e-4,
+    "coulomb.raw_ws_injected": 1e-4,
+    "coulomb.raw_gamma_ne":    1e-5,
+    "coulomb.raw_gamma_ee":    1e-5,
+    "coulomb.raw_wall_A":      1e-6,
+    "overlap.raw_B_ne":        1e-5,
+}
+MAX_GRAD_NORM = 10.0          # global gradient-norm clip for joint trainer
+W_EA = 1.0 / 100.0 ** 2      # weight for EA loss: unit error ≈ 100 kcal/mol
+W_IP = 1.0 / 300.0 ** 2      # weight for IP loss: unit error ≈ 300 kcal/mol
+
+
+# ─── training loop ────────────────────────────────────────────────────────────
+
+def _eval_ea_ip(carried_state, phase, relax_steps, lr_relax, device,
+                r_neutral=2.590, r_anion=2.745, r_cation=2.764):
+    """Evaluate EA and IP at DFT equilibrium bond lengths using carried_state."""
+    E = {}
+    for ch, r in [(0, r_neutral), (-1, r_anion), (+1, r_cation)]:
+        m, R = build_ag2(r, ch, device)
+        make_sanity_groups(m, phase)
+        if carried_state:
+            compatible_load_trainable_state(m, carried_state, old_elements=["Ag"])
+        relax_electrons(m, R, n_inner=relax_steps, lr=lr_relax)
+        with torch.no_grad():
+            Ev, info = m(R)
+        E[ch] = (float(Ev), tensor_breakdown_to_float(info["breakdown"]))
+    EA = E[0][0] - E[-1][0]
+    IP = E[+1][0] - E[0][0]
+    return EA, IP, E
+
 
 def run_phase(phase: str, dataset, device, n_epochs: int, relax_steps: int, lr_relax: float,
               carried_state=None, checkpoint: Path = None, log_path: Path = None):
-    print(f"\n── Phase {phase} ─────────────────────────────────────────────────────")
+    """Training loop for synthetic / ORCA datasets (relative-energy loss)."""
+    print(f"\n── Phase {phase} (relative-E mode) ──────────────────────────────────")
 
-    # Pre-compute reference energies for each charge group
-    ref_E_pred = {}
-    for item in dataset:
-        if item["is_ref"]:
-            ch = item["charge"]
-            model, R = build_ag2(item["r"], ch, device)
-            make_sanity_groups(model, phase)
-            if carried_state:
-                compatible_load_trainable_state(model, carried_state, old_elements=["Ag"])
-            relax_electrons(model, R, n_inner=relax_steps, lr=lr_relax)
-            with torch.no_grad():
-                E, _ = model(R)
-            ref_E_pred[ch] = float(E)
+    # Reference energies — recomputed at start of each epoch so they stay
+    # consistent with the evolving carried_state
+    def _refresh_refs():
+        refs = {}
+        for item in dataset:
+            if item["is_ref"]:
+                ch = item["charge"]
+                m, R = build_ag2(item["r"], ch, device)
+                make_sanity_groups(m, phase)
+                if carried_state:
+                    compatible_load_trainable_state(m, carried_state, old_elements=["Ag"])
+                relax_electrons(m, R, n_inner=relax_steps, lr=lr_relax)
+                with torch.no_grad():
+                    Ev, _ = m(R)
+                refs[ch] = float(Ev)
+        return refs
 
     fieldnames = ["epoch", "item", "phase", "loss", "loss_relE", "loss_EA",
                   "loss_guard", "E_wall_mobile", "E_wall_injected", "E_wall_d",
-                  "E_Ne", "E_NN", "EA_at_2p7"]
+                  "E_Ne", "E_NN", "EA_kcal", "IP_kcal"]
     if log_path:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_fh = open(log_path, "a", newline="")
@@ -282,6 +324,8 @@ def run_phase(phase: str, dataset, device, n_epochs: int, relax_steps: int, lr_r
         log_fh = writer = None
 
     for epoch in range(n_epochs):
+        ref_E_pred = _refresh_refs()
+
         for item in dataset:
             r = item["r"]; ch = item["charge"]
             dE = float(item["dE_family_kcal"])
@@ -301,20 +345,18 @@ def run_phase(phase: str, dataset, device, n_epochs: int, relax_steps: int, lr_r
             E, info = model(Rg)
             bd = tensor_breakdown_to_float(info["breakdown"])
 
-            # Relative energy loss
             ref_E = ref_E_pred.get(ch)
             if ref_E is not None and not item["is_ref"]:
                 loss_relE = (E - ref_E - dE).pow(2)
             else:
                 loss_relE = E * 0.0
 
-            # EA loss: penalize if anion is more expensive than neutral at same R
+            # EA sign loss (gradient-correct: uses E directly, not detached)
             loss_EA = E * 0.0
             if ch == -1 and ref_E_pred.get(0) is not None:
-                # EA should be positive (anion lower than neutral)
-                ea = ref_E_pred[0] - float(E.detach())
-                if ea < 0:
-                    loss_EA = torch.tensor(-ea, dtype=torch.float32, device=device)
+                # Penalise when anion energy exceeds neutral (EA < 0)
+                ea_err = ref_E_pred[0] - E   # want this > 0
+                loss_EA = torch.relu(-ea_err)
 
             loss_guard = guard_loss(model, Rg, info)
             loss = 1e-4 * loss_relE + 1e-2 * loss_EA + loss_guard
@@ -328,7 +370,6 @@ def run_phase(phase: str, dataset, device, n_epochs: int, relax_steps: int, lr_r
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
             model.active.project_in_place()
-
             carried_state = trainable_state_dict(model)
 
             if writer:
@@ -341,9 +382,13 @@ def run_phase(phase: str, dataset, device, n_epochs: int, relax_steps: int, lr_r
                     "E_wall_d":        bd.get("E_wall_d", float("nan")),
                     "E_Ne":            bd.get("E_Ne", float("nan")),
                     "E_NN":            bd.get("E_NN", float("nan")),
-                    "EA_at_2p7": float("nan"),
+                    "EA_kcal": float("nan"), "IP_kcal": float("nan"),
                 })
                 log_fh.flush()
+
+        # Per-epoch eval
+        EA, IP, _ = _eval_ea_ip(carried_state, phase, min(relax_steps, 40), lr_relax, device)
+        print(f"  epoch {epoch:3d}  EA={EA:+9.2f}  IP={IP:+9.2f}  kcal/mol")
 
         if checkpoint:
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
@@ -353,6 +398,313 @@ def run_phase(phase: str, dataset, device, n_epochs: int, relax_steps: int, lr_r
     if log_fh:
         log_fh.close()
     return carried_state
+
+
+def run_phase_dft_legacy_DO_NOT_USE(phase: str, records, device, n_epochs: int,
+                                    relax_steps: int, lr_relax: float,
+                                    carried_state=None, checkpoint: Path = None,
+                                    log_path: Path = None):
+    """DEPRECATED — DO NOT USE.
+
+    This function computes EA/IP from DIFFERENT model parameter states within
+    each epoch (stale neutral reference vs post-update anion/cation).  The
+    resulting loss is not a physical EA/IP loss and causes parameters to drift
+    in the wrong direction.  It is kept here for reference only.
+
+    Use run_phase_dft_joint() instead.
+    """
+    raise RuntimeError(
+        "run_phase_dft_legacy_DO_NOT_USE was called.  "
+        "This function is disabled.  Use run_phase_dft_joint() instead."
+    )
+
+
+# ─── joint-trainer helpers ────────────────────────────────────────────────────
+
+def named_trainable_parameters(model, phase: str) -> dict:
+    """Return {param_name: parameter} for all params enabled by make_sanity_groups.
+
+    Calls make_sanity_groups internally, so this also sets requires_grad correctly.
+    Names match those returned by model.named_parameters() and trainable_state_dict.
+    """
+    make_sanity_groups(model, phase)
+    return {name: p for name, p in model.named_parameters() if p.requires_grad}
+
+
+def evaluate_ag2_physics(trainable_state, phase: str, device, records,
+                         relax_steps: int = 40, lr_relax: float = 5e-3) -> dict:
+    """Consistent physical evaluation of EA and IP.
+
+    Builds fresh neutral, anion, cation models, loads the SAME trainable_state
+    into all three, relaxes carriers independently, then evaluates energies
+    under no_grad.  The returned EA and IP are physically meaningful because
+    all three models share identical global parameters.
+
+    This is the only function permitted to report EA/IP metrics.
+    """
+    import numpy as np
+
+    EA_target = records[0]["target_EA_kcal"]
+    IP_target = records[0]["target_IP_kcal"]
+
+    def _bond(rec):
+        c = rec["coords"]
+        return float(np.linalg.norm(np.array(c[1]) - np.array(c[0])))
+
+    r_by_q = {rec["charge"]: _bond(rec) for rec in records}
+
+    energies = {}
+    bds = {}
+    for ch in (0, -1, +1):
+        m, R = build_ag2(r_by_q[ch], ch, device)
+        make_sanity_groups(m, phase)
+        if trainable_state:
+            compatible_load_trainable_state(m, trainable_state, old_elements=["Ag"])
+        relax_electrons(m, R, n_inner=relax_steps, lr=lr_relax)
+        with torch.no_grad():
+            E, info = m(R)
+        energies[ch] = float(E)
+        bds[ch] = tensor_breakdown_to_float(info["breakdown"])
+
+    EA = energies[0] - energies[-1]
+    IP = energies[+1] - energies[0]
+    return {
+        "E0":       energies[0],
+        "Ean":      energies[-1],
+        "Ecat":     energies[+1],
+        "EA":       EA,
+        "IP":       IP,
+        "EA_error": EA - EA_target,
+        "IP_error": IP - IP_target,
+        "breakdowns": bds,
+    }
+
+
+def build_ag2_triplet(records, phase: str, device, carried_state=None) -> dict:
+    """Build neutral, anion, cation Ag2 models from extracted SI records.
+
+    All three models receive the same trainable_state (if provided).
+    Returns {charge: (model, R, record)} for charge in {0, -1, +1}.
+    """
+    import numpy as np
+
+    def _bond(rec):
+        c = rec["coords"]
+        return float(np.linalg.norm(np.array(c[1]) - np.array(c[0])))
+
+    r_by_q  = {rec["charge"]: _bond(rec) for rec in records}
+    rec_by_q = {rec["charge"]: rec        for rec in records}
+    triplet  = {}
+    for ch in (0, -1, +1):
+        m, R = build_ag2(r_by_q[ch], ch, device)
+        make_sanity_groups(m, phase)
+        if carried_state:
+            compatible_load_trainable_state(m, carried_state, old_elements=["Ag"])
+        triplet[ch] = (m, R, rec_by_q[ch])
+    return triplet
+
+
+def relax_triplet(triplet: dict, relax_steps: int, lr_relax: float, phase: str):
+    """Relax carrier variables for each model in the triplet independently.
+
+    Relaxation updates only active (carrier) latent variables; global trainable
+    params are not modified.  After relaxation, make_sanity_groups is called
+    again on each model to restore the correct requires_grad flags, since
+    relax_electrons may alter them.
+    """
+    for ch, (model, R, _) in triplet.items():
+        relax_electrons(model, R, n_inner=relax_steps, lr=lr_relax)
+        make_sanity_groups(model, phase)   # restore: global params on, active frozen
+
+
+def run_phase_dft_joint(
+    phase: str,
+    records,
+    device,
+    n_epochs: int,
+    relax_steps: int,
+    lr_relax: float,
+    carried_state=None,
+    checkpoint: Path = None,
+    log_path: Path = None,
+):
+    """Joint EA/IP trainer: all three charge states trained in one step.
+
+    For each epoch:
+      1. Build neutral, anion, cation models — all loaded from the SAME state.
+      2. Relax carrier positions independently (no gradient through global params).
+      3. Forward pass all three simultaneously.
+      4. Compute joint scalar loss:
+           L = W_EA*(EA - EA_tgt)^2 + W_IP*(IP - IP_tgt)^2 + guard_sum + sign_penalty
+         where EA = E0 - Ean and IP = Ecat - E0 (no detach, no float() on energies).
+      5. Backprop once through L.
+      6. Accumulate gradients by parameter name across all three models.
+      7. Clip global gradient norm to MAX_GRAD_NORM.
+      8. Apply manual SGD update to carried_state tensors.
+      9. Evaluate physical EA/IP via evaluate_ag2_physics (consistent same-state eval).
+      10. Log and checkpoint.
+
+    No stale neutral reference.  No per-charge optimizers.  No mixed model states.
+    """
+    import numpy as np
+
+    print(f"\n── Phase {phase} (joint DFT-target, extracted_si) ───────────────────")
+
+    EA_target = records[0]["target_EA_kcal"]
+    IP_target = records[0]["target_IP_kcal"]
+
+    # Bootstrap carried_state from fresh model if not provided.
+    if carried_state is None:
+        m_init, _ = build_ag2(
+            float(np.linalg.norm(np.array(records[0]["coords"][1]) - np.array(records[0]["coords"][0]))),
+            0, device,
+        )
+        make_sanity_groups(m_init, phase)
+        carried_state = trainable_state_dict(m_init)
+
+    # Log setup.
+    fieldnames = [
+        "epoch", "loss_total", "loss_ea", "loss_ip", "loss_guard",
+        "EA", "IP", "EA_error", "IP_error", "E0", "Ean", "Ecat",
+        "E_Ne_anion", "E_ee_anion",
+        "E_wall_injected_anion", "E_wall_mobile_anion", "E_wall_d_anion",
+    ]
+    if log_path:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = open(log_path, "w", newline="")
+        writer = csv.DictWriter(log_fh, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+    else:
+        log_fh = writer = None
+
+    # Print initial physical state before any training.
+    phys0 = evaluate_ag2_physics(carried_state, phase, device, records,
+                                  min(relax_steps, 40), lr_relax)
+    print(f"  targets:  EA = {EA_target:+.2f}  IP = {IP_target:+.2f} kcal/mol")
+    print(f"  initial:  EA = {phys0['EA']:+.2f}  IP = {phys0['IP']:+.2f} kcal/mol")
+    print(f"  {'epoch':>5}  {'EA':>10}  {'IP':>10}  {'ΔEA':>10}  {'ΔIP':>10}  {'loss':>10}")
+    print("  " + "-" * 60)
+
+    for epoch in range(n_epochs):
+        # ── Step 1-2: build and relax triplet from same state ─────────────────
+        triplet = build_ag2_triplet(records, phase, device, carried_state)
+        relax_triplet(triplet, relax_steps, lr_relax, phase)
+
+        model0,   R0,   _ = triplet[0]
+        model_an, R_an, _ = triplet[-1]
+        model_cat, R_cat, _ = triplet[+1]
+
+        # ── Step 3: forward pass — gradient flows through global trainable params
+        E0,   info0    = model0(R0)
+        Ean,  info_an  = model_an(R_an)
+        Ecat, info_cat = model_cat(R_cat)
+
+        # ── Step 4: joint loss — no float(), no detach on energy tensors ──────
+        EA = E0 - Ean
+        IP = Ecat - E0
+
+        loss_ea    = W_EA * (EA - EA_target).pow(2)
+        loss_ip    = W_IP * (IP - IP_target).pow(2)
+        loss_guard = (guard_loss(model0,   R0,   info0)
+                    + guard_loss(model_an, R_an, info_an)
+                    + guard_loss(model_cat, R_cat, info_cat))
+        # Secondary sign penalty: weakly push EA>0 and IP>0 even before main loss converges.
+        loss_sign  = 0.1 * torch.relu(-EA).pow(2) + 0.01 * torch.relu(-IP).pow(2)
+        loss       = loss_ea + loss_ip + loss_guard + loss_sign
+
+        if not torch.isfinite(loss):
+            print(f"  epoch {epoch:3d}: non-finite loss — skipping parameter update")
+            continue
+
+        # ── Step 5: single backward pass ──────────────────────────────────────
+        loss.backward()
+
+        # ── Step 6: collect and sum gradients by parameter name ───────────────
+        grad_by_name: dict = {}
+        for m in (model0, model_an, model_cat):
+            for name, p in m.named_parameters():
+                if p.requires_grad and p.grad is not None:
+                    g = p.grad.detach().cpu()
+                    if name in grad_by_name:
+                        grad_by_name[name].add_(g)
+                    else:
+                        grad_by_name[name] = g.clone()
+
+        # ── Step 7: clip global gradient norm ─────────────────────────────────
+        if grad_by_name:
+            total_norm = torch.sqrt(
+                sum(g.pow(2).sum() for g in grad_by_name.values())
+            ).item()
+            clip_coef = min(1.0, MAX_GRAD_NORM / (total_norm + 1e-8))
+        else:
+            clip_coef = 1.0
+
+        # ── Step 8: manual SGD update ─────────────────────────────────────────
+        new_state = {}
+        for name, val in carried_state.items():
+            if name in grad_by_name:
+                lr = LR_BY_PARAM.get(name, 1e-5)
+                delta = lr * clip_coef * grad_by_name[name].to(
+                    dtype=val.dtype, device=val.device
+                )
+                new_state[name] = val - delta
+            else:
+                new_state[name] = val
+        carried_state = new_state
+
+        # ── Step 9: consistent physical evaluation ────────────────────────────
+        phys = evaluate_ag2_physics(carried_state, phase, device, records,
+                                     min(relax_steps, 40), lr_relax)
+
+        print(f"  {epoch:5d}  {phys['EA']:+10.3f}  {phys['IP']:+10.3f}"
+              f"  {phys['EA_error']:+10.3f}  {phys['IP_error']:+10.3f}"
+              f"  {float(loss.detach()):10.4g}")
+
+        # ── Step 10: log ──────────────────────────────────────────────────────
+        if writer:
+            bd_an = phys["breakdowns"].get(-1, {})
+            writer.writerow({
+                "epoch":                   epoch,
+                "loss_total":              float(loss.detach()),
+                "loss_ea":                 float(loss_ea.detach()),
+                "loss_ip":                 float(loss_ip.detach()),
+                "loss_guard":              float(loss_guard.detach()),
+                "EA":                      phys["EA"],
+                "IP":                      phys["IP"],
+                "EA_error":                phys["EA_error"],
+                "IP_error":                phys["IP_error"],
+                "E0":                      phys["E0"],
+                "Ean":                     phys["Ean"],
+                "Ecat":                    phys["Ecat"],
+                "E_Ne_anion":              bd_an.get("E_Ne",             float("nan")),
+                "E_ee_anion":              bd_an.get("E_ee",             float("nan")),
+                "E_wall_injected_anion":   bd_an.get("E_wall_injected",  float("nan")),
+                "E_wall_mobile_anion":     bd_an.get("E_wall_mobile",    float("nan")),
+                "E_wall_d_anion":          bd_an.get("E_wall_d",         float("nan")),
+            })
+            log_fh.flush()
+
+        if checkpoint:
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({
+                "phase": phase, "epoch": epoch,
+                "trainable_state": carried_state, "elements": ["Ag"],
+            }, checkpoint)
+
+    if log_fh:
+        log_fh.close()
+    return carried_state
+
+
+# ─── DEPRECATED trainer (wrong mixed-state EA/IP loss) ───────────────────────
+
+def run_phase_dft(phase: str, records, device, n_epochs: int, relax_steps: int, lr_relax: float,
+                  carried_state=None, checkpoint: Path = None, log_path: Path = None):
+    """DEPRECATED — raises immediately.  Use run_phase_dft_joint()."""
+    raise RuntimeError(
+        "run_phase_dft() is disabled (mixed-state EA/IP bug).  "
+        "Use run_phase_dft_joint() instead."
+    )
 
 
 # ─���─ dry run ───────────────────��───────────────────────────��──────────────────
@@ -453,6 +805,8 @@ def main():
     parser.add_argument("--log",       default="results/sanity/ag2_sanity_log.csv")
     parser.add_argument("--write-gate", action="store_true",
                         help="Write gate file if all criteria pass")
+    parser.add_argument("--reset", action="store_true",
+                        help="Delete existing checkpoint before training")
     args = parser.parse_args()
 
     device = default_device(args.device)
@@ -478,6 +832,10 @@ def main():
         print(f"Dataset: {len(dataset)} items  (synthetic)")
 
     ckpt_path = ROOT / args.checkpoint
+    if args.reset and ckpt_path.exists():
+        ckpt_path.unlink()
+        print(f"Reset: deleted {ckpt_path}")
+
     carried_state = None
     if ckpt_path.exists():
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -486,13 +844,24 @@ def main():
 
     phases = args.phase or ["A"]
     for ph in phases:
-        carried_state = run_phase(
-            ph, dataset, device, args.epochs,
-            args.relax_steps, args.relax_lr,
-            carried_state=carried_state,
-            checkpoint=ckpt_path,
-            log_path=ROOT / args.log,
-        )
+        if src == "extracted_si":
+            from datasets.ag_dataset_loader import build_ag2_phaseA_records
+            dft_records = build_ag2_phaseA_records()
+            carried_state = run_phase_dft_joint(
+                ph, dft_records, device, args.epochs,
+                args.relax_steps, args.relax_lr,
+                carried_state=carried_state,
+                checkpoint=ckpt_path,
+                log_path=ROOT / args.log,
+            )
+        else:
+            carried_state = run_phase(
+                ph, dataset, device, args.epochs,
+                args.relax_steps, args.relax_lr,
+                carried_state=carried_state,
+                checkpoint=ckpt_path,
+                log_path=ROOT / args.log,
+            )
 
     if args.write_gate:
         ok = dry_run(device)
