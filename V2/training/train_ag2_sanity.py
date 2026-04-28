@@ -258,12 +258,22 @@ def load_orca_dataset(orca_root: Path):
 # Per-parameter SGD learning rates for run_phase_dft_joint.
 # Keys match names returned by model.named_parameters().
 LR_BY_PARAM = {
+    # Phase A
     "coulomb.raw_ws_mobile":   1e-4,
     "coulomb.raw_ws_injected": 1e-4,
     "coulomb.raw_gamma_ne":    1e-5,
     "coulomb.raw_gamma_ee":    1e-5,
     "coulomb.raw_wall_A":      1e-6,
     "overlap.raw_B_ne":        1e-5,
+    # Phase B — overlap core and gamma_ee fine-tune
+    "overlap.w_s":    5e-5,
+    "overlap.w_p":    5e-5,
+    "overlap.w_d":    5e-5,
+    "overlap.u_s":    5e-5,
+    "overlap.u_p":    5e-5,
+    "overlap.u_d":    5e-5,
+    "overlap.A_same": 5e-5,
+    "overlap.A_opp":  5e-5,
 }
 MAX_GRAD_NORM = 10.0          # global gradient-norm clip for joint trainer
 W_EA = 1.0 / 100.0 ** 2      # weight for EA loss: unit error ≈ 100 kcal/mol
@@ -546,6 +556,8 @@ def run_phase_dft_joint(
     carried_state=None,
     checkpoint: Path = None,
     log_path: Path = None,
+    ea_tol: float = None,
+    ip_tol: float = None,
 ):
     """Joint EA/IP trainer: all three charge states trained in one step.
 
@@ -572,14 +584,29 @@ def run_phase_dft_joint(
     EA_target = records[0]["target_EA_kcal"]
     IP_target = records[0]["target_IP_kcal"]
 
-    # Bootstrap carried_state from fresh model if not provided.
+    # Build reference model to discover all trainable params for this phase.
+    # Loading the (possibly partial) carried_state first ensures that Phase A
+    # params keep their trained values when Phase B is initialized from a
+    # Phase A checkpoint that doesn't yet contain Phase B param names.
+    r_ref = float(np.linalg.norm(
+        np.array(records[0]["coords"][1]) - np.array(records[0]["coords"][0])
+    ))
+    m_ref, _ = build_ag2(r_ref, 0, device)
+    make_sanity_groups(m_ref, phase)
+    if carried_state is not None:
+        compatible_load_trainable_state(m_ref, carried_state, old_elements=["Ag"])
+    ref_state = trainable_state_dict(m_ref)
+
     if carried_state is None:
-        m_init, _ = build_ag2(
-            float(np.linalg.norm(np.array(records[0]["coords"][1]) - np.array(records[0]["coords"][0]))),
-            0, device,
-        )
-        make_sanity_groups(m_init, phase)
-        carried_state = trainable_state_dict(m_init)
+        carried_state = ref_state
+    else:
+        # Extend carried_state with any params this phase needs that are absent.
+        # Typical case: loading a Phase A checkpoint for Phase B training —
+        # gamma_ee, w_s/p/d, u_s/p/d, A_same/A_opp are not yet in the dict.
+        carried_state = dict(carried_state)
+        for name, val in ref_state.items():
+            if name not in carried_state:
+                carried_state[name] = val
 
     # Log setup.
     fieldnames = [
@@ -678,6 +705,21 @@ def run_phase_dft_joint(
         print(f"  {epoch:5d}  {phys['EA']:+10.3f}  {phys['IP']:+10.3f}"
               f"  {phys['EA_error']:+10.3f}  {phys['IP_error']:+10.3f}"
               f"  {float(loss.detach()):10.4g}")
+
+        # ── Early stopping ────────────────────────────────────────────────────
+        if ea_tol is not None and ip_tol is not None:
+            if abs(phys["EA_error"]) < ea_tol and abs(phys["IP_error"]) < ip_tol:
+                print(f"\n  *** Early stop at epoch {epoch}: "
+                      f"|ΔEA|={abs(phys['EA_error']):.3f} < {ea_tol}, "
+                      f"|ΔIP|={abs(phys['IP_error']):.3f} < {ip_tol}")
+                if checkpoint:
+                    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save({"phase": phase, "epoch": epoch,
+                                "trainable_state": carried_state, "elements": ["Ag"]},
+                               checkpoint)
+                if log_path and log_fh:
+                    log_fh.flush()
+                return carried_state
 
         # ── Step 10: log ──────────────────────────────────────────────────────
         if writer:
@@ -821,7 +863,13 @@ def main():
                         choices=["synthetic", "orca", "extracted_si"],
                         help="Data source: synthetic (default), orca, or extracted_si (McKee 2017)")
     parser.add_argument("--checkpoint", default="results/sanity/ag2_sanity_ckpt.pt")
+    parser.add_argument("--load-checkpoint", default=None,
+                        help="Load initial state from this checkpoint (separate from --checkpoint save path)")
     parser.add_argument("--log",       default="results/sanity/ag2_sanity_log.csv")
+    parser.add_argument("--early-stop-ea", type=float, default=None,
+                        help="Stop when |EA - target| < this value (kcal/mol)")
+    parser.add_argument("--early-stop-ip", type=float, default=None,
+                        help="Stop when |IP - target| < this value (kcal/mol)")
     parser.add_argument("--write-gate", action="store_true",
                         help="Write gate file if all criteria pass")
     parser.add_argument("--reset", action="store_true",
@@ -856,10 +904,11 @@ def main():
         print(f"Reset: deleted {ckpt_path}")
 
     carried_state = None
-    if ckpt_path.exists():
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    load_path = ROOT / args.load_checkpoint if args.load_checkpoint else ckpt_path
+    if load_path.exists():
+        ckpt = torch.load(load_path, map_location="cpu", weights_only=False)
         carried_state = ckpt.get("trainable_state")
-        print(f"Resumed from {ckpt_path}")
+        print(f"Loaded initial state from {load_path}")
 
     phases = args.phase or ["A"]
     for ph in phases:
@@ -872,6 +921,8 @@ def main():
                 carried_state=carried_state,
                 checkpoint=ckpt_path,
                 log_path=ROOT / args.log,
+                ea_tol=args.early_stop_ea,
+                ip_tol=args.early_stop_ip,
             )
         else:
             carried_state = run_phase(
