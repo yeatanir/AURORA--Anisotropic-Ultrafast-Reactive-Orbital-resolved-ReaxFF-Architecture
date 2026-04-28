@@ -40,6 +40,7 @@ for p in (SRC, TRAINING):
         sys.path.insert(0, str(p))
 
 from aurora_active_space import default_device, initialize_carriers
+from datasets.ag_dataset_loader import build_ag2_phaseA_records
 from aurora_dynamics import relax_electrons
 from aurora_net import AuroraNet, tensor_breakdown_to_float
 from ReaxFF_lite import AuroraHostLattice
@@ -173,6 +174,50 @@ def make_dataset():
                 "dE_family_kcal": r - ref_r,  # placeholder until DFT; just encodes ordering
                 "is_ref": abs(r - ref_r) < 1e-6,
             })
+    return items
+
+
+def make_extracted_si_dataset():
+    """Ag₂ dataset from the extracted McKee & Samokhvalov (2017) SI geometries.
+
+    Records come from build_ag2_phaseA_records().  Each record is converted to
+    the same dict shape used by the synthetic dataset so run_phase() is
+    unchanged:
+      r               — bond length derived from the DFT geometry
+      charge          — 0 / +1 / -1
+      dE_family_kcal  — E(this charge) - E_ref(this charge) in kcal/mol;
+                        the lowest-energy geometry within each charge family is
+                        the reference (dE = 0).
+      is_ref          — True for the equilibrium geometry of each charge
+      E_kcal          — absolute energy (for cross-charge EA/IP targets)
+      target_bond_ang — DFT equilibrium bond length
+      target_EA_kcal  — DFT electron affinity target
+      target_IP_kcal  — DFT ionisation potential target
+    """
+    import numpy as np
+    raw = build_ag2_phaseA_records()
+
+    # Minimum absolute energy per charge group (= equilibrium geometry)
+    ref_E = {rec["charge"]: rec["E_kcal"] for rec in raw}
+
+    items = []
+    for rec in raw:
+        ch     = rec["charge"]
+        coords = rec["coords"]  # [[x,y,z], [x,y,z]] for Ag2
+        r      = float(np.linalg.norm(
+            np.array(coords[1]) - np.array(coords[0])
+        ))
+        dE = rec["E_kcal"] - ref_E[ch]
+        items.append({
+            "r":               r,
+            "charge":          ch,
+            "dE_family_kcal":  dE,
+            "is_ref":          abs(dE) < 1e-4,
+            "E_kcal":          rec["E_kcal"],
+            "target_bond_ang": rec["target_bond_ang"],
+            "target_EA_kcal":  rec["target_EA_kcal"],
+            "target_IP_kcal":  rec["target_IP_kcal"],
+        })
     return items
 
 
@@ -401,6 +446,9 @@ def main():
     parser.add_argument("--device",    default="auto")
     parser.add_argument("--orca-root", default=None,
                         help="ORCA output dir for real DFT training data")
+    parser.add_argument("--dataset-source", default="synthetic",
+                        choices=["synthetic", "orca", "extracted_si"],
+                        help="Data source: synthetic (default), orca, or extracted_si (McKee 2017)")
     parser.add_argument("--checkpoint", default="results/sanity/ag2_sanity_ckpt.pt")
     parser.add_argument("--log",       default="results/sanity/ag2_sanity_log.csv")
     parser.add_argument("--write-gate", action="store_true",
@@ -417,9 +465,17 @@ def main():
             sys.exit(1)
         return
 
-    orca_root = ROOT / args.orca_root if args.orca_root else None
-    dataset = (load_orca_dataset(orca_root) if orca_root else None) or make_dataset()
-    print(f"Dataset: {len(dataset)} items  ({'ORCA' if orca_root else 'synthetic'})")
+    src = args.dataset_source
+    if src == "extracted_si":
+        dataset = make_extracted_si_dataset()
+        print(f"Dataset: {len(dataset)} items  (extracted_si — McKee & Samokhvalov 2017)")
+    elif src == "orca":
+        orca_root = ROOT / args.orca_root if args.orca_root else None
+        dataset = (load_orca_dataset(orca_root) if orca_root else None) or make_dataset()
+        print(f"Dataset: {len(dataset)} items  ({'ORCA' if orca_root and dataset else 'synthetic (ORCA fallback)'})")
+    else:
+        dataset = make_dataset()
+        print(f"Dataset: {len(dataset)} items  (synthetic)")
 
     ckpt_path = ROOT / args.checkpoint
     carried_state = None
