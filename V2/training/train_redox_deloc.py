@@ -1,37 +1,31 @@
 #!/usr/bin/env python3
 """Phase F — Train IPR delocalization coefficients a_e and a_h.
 
-Trains only raw_a_e and raw_a_h in AuroraRedoxDelocalization.  All other
-parameters (Phase D checkpoint values) are frozen.
+Trains only a_e and a_h (physical IPR penalty coefficients) in
+AuroraRedoxDelocalization.  All Phase D checkpoint parameters are frozen.
 
-Strategy:
-  For each training step on cluster n (charge ∈ {0, -1, +1}):
-    1. Build model with frozen Phase D params + current a_e / a_h
-    2. Re-relax carriers WITH the delocalization term in the energy
-    3. Compute EA = E(neutral) − E(anion), IP = E(cation) − E(neutral)
-    4. Accumulate loss = Σ_n [ ((EA−EA_ref)/SCALE)² + ((IP−IP_ref)/SCALE)² ]
-    5. Backprop through a_e, a_h (positions treated as fixed after relaxation)
+Why finite differences (not autograd):
+  The delocalization penalty changes the ENERGY LANDSCAPE, so carrier positions
+  change after re-relaxation.  The autograd gradient dL/d(a) holds positions
+  fixed (treating relaxed positions as constants) — this gives the WRONG sign
+  for a_h on Ag5 cation (penalty adds energy, but re-relaxation removes MORE
+  energy by moving the hole outward).  Finite differences in physical space
+  capture the full effect including re-relaxation, at the cost of 2 extra
+  forward passes per parameter per step.
 
-Why this works:
-  - E_redox_deloc = a_e * IPR_e + a_h * IPR_h
-  - At the relaxed position, dE/d(a_e) = IPR_e (non-zero for localized carrier)
-  - Gradient flows from EA/IP loss → a_e / a_h
-  - On the NEXT epoch, re-relaxation moves the carrier to a position that
-    is optimal under the NEW delocalization penalty → self-consistent loop
-
-Failure modes to watch for (logged carefully):
+Failure modes logged:
+  - gradient sign flip between same/different cluster sizes
   - a_e or a_h diverging (clamped at MAX_A)
   - Ag2 EA/IP degrading while Ag5 improves (structural tension)
-  - Loss oscillation (limit cycle in relaxation–gradient loop)
 
 Output:
     results/ag_phaseF_deloc.pt  — checkpoint with trained a_e, a_h
-    results/ag_phaseF_deloc.csv — per-epoch EA/IP for all training clusters
+    results/ag_phaseF_deloc.csv — training log
 
 Usage:
     python training/train_redox_deloc.py \\
         --checkpoint results/sanity/ag2_phaseD_offset.pt \\
-        --epochs 60 --lr 1.0
+        --epochs 40 --lr 3.0 --fd-delta 0.5
 """
 
 from __future__ import annotations
@@ -58,42 +52,16 @@ from datasets.ag_dataset_loader import build_cluster_records, ea_kcal, ip_kcal
 from train_ag_multi_cluster import build_agn, _load_state_into_model
 from train_ag2_sanity import make_sanity_groups
 
-TRAIN_SIZES   = [2, 3, 4, 5, 6]
-SCALE         = 20.0       # kcal/mol normalisation
-MAX_GRAD_NORM = 5.0
-MAX_A         = 500.0      # hard clamp on a_e / a_h
+TRAIN_SIZES = [2, 3, 4, 5, 6]
+SCALE       = 20.0      # kcal/mol normalisation
+MAX_A       = 500.0     # hard clamp on physical a_e / a_h
 
 
-# ─── helpers ─────────────────────────────────────────────────────────────────
+# ─── core evaluation ─────────────────────────────────────────────────────────
 
-def _get_deloc_params(m: AuroraNet):
-    return [m.redox_deloc.raw_a_e, m.redox_deloc.raw_a_h]
-
-
-def _build_model_frozen(n: int, charge: int, records: dict,
-                        base_state: dict, a_e_val: float, a_h_val: float,
-                        device):
-    """Build Ag_n[charge] with all params frozen except redox_deloc.raw_a_e/h."""
-    coords = records[(n, charge)]["coords"]
-    m, R = build_agn(coords, charge, device)
-    make_sanity_groups(m, "A")
-    _load_state_into_model(m, base_state)
-    # Load delocalization coefficients (inverse-softplus)
-    with torch.no_grad():
-        # a_e = softplus(raw_a_e) → raw_a_e = log(exp(a_e) - 1)
-        def inv_sp(x):
-            x_t = torch.tensor(x, dtype=torch.float32)
-            return torch.log(torch.exp(x_t) - 1.0) if x > 0 else torch.tensor(-10.0)
-        m.redox_deloc.raw_a_e.fill_(inv_sp(a_e_val).item())
-        m.redox_deloc.raw_a_h.fill_(inv_sp(a_h_val).item())
-    # Freeze everything
+def _relax(m, R, relax_steps: int, lr_relax: float):
     for p in m.parameters():
         p.requires_grad_(False)
-    return m, R
-
-
-def _relax_model(m: AuroraNet, R, relax_steps: int, lr_relax: float):
-    """Relax active space (carrier positions) with frozen global params."""
     for p in [m.active.x, m.active.log_s, m.active.c0,
               m.active.c1, m.active.C2_raw]:
         p.requires_grad_(True)
@@ -102,75 +70,69 @@ def _relax_model(m: AuroraNet, R, relax_steps: int, lr_relax: float):
         p.requires_grad_(False)
 
 
-def _eval_E(n: int, charge: int, records: dict, base_state: dict,
-            a_e: float, a_h: float, device,
-            relax_steps: int, lr_relax: float) -> float | None:
-    """Build, relax, evaluate E_total for ONE (n, charge) combination."""
-    if (n, charge) not in records:
-        return None
-    m, R = _build_model_frozen(n, charge, records, base_state, a_e, a_h, device)
-    _relax_model(m, R, relax_steps, lr_relax)
+def _set_deloc_coeffs(m: AuroraNet, a_e: float, a_h: float):
+    """Write physical a_e, a_h into the model's delocalization raw params."""
+    def inv_sp(x: float) -> float:
+        import math
+        if x <= 1e-8:
+            return -20.0
+        return math.log(math.exp(x) - 1.0)
     with torch.no_grad():
-        E, _ = m(R)
-    return float(E)
+        m.redox_deloc.raw_a_e.fill_(inv_sp(a_e))
+        m.redox_deloc.raw_a_h.fill_(inv_sp(a_h))
 
 
-def _train_step(n: int, records: dict, base_state: dict,
-                a_e_val: float, a_h_val: float, device,
-                relax_steps: int, lr_relax: float):
-    """Compute EA, IP and their gradients w.r.t. a_e, a_h for cluster Ag_n.
+def eval_E(n: int, charge: int, coords, base_state: dict,
+           a_e: float, a_h: float, device,
+           relax_steps: int, lr_relax: float) -> float | None:
+    """Build Ag_n[charge], set delocalization coeffs, relax, return E_total."""
+    m, R = build_agn(coords, charge, device)
+    make_sanity_groups(m, "A")
+    _load_state_into_model(m, base_state)
+    _set_deloc_coeffs(m, a_e, a_h)
+    _relax(m, R, relax_steps, lr_relax)
+    with torch.no_grad():
+        E, info = m(R)
+    val = float(E)
+    if not torch.isfinite(torch.tensor(val)):
+        return None
+    return val
 
-    Returns (EA, IP, grad_a_e, grad_a_h) or None if cluster unavailable.
 
-    The gradient computation: after relaxation (positions frozen), enable
-    raw_a_e and raw_a_h, re-run forward once to get a differentiable E_total.
-    Then EA = E_neutral - E_anion (using the numerical neutral from no-grad pass)
-    and IP = E_cation - E_neutral; backprop through a_e/a_h.
+def compute_loss(records: dict, base_state: dict, a_e: float, a_h: float,
+                 device, relax_steps: int, lr_relax: float
+                 ) -> tuple[float, dict]:
+    """Evaluate total EA/IP loss for all training clusters.
+
+    Returns (loss, results_dict).
     """
-    for ch in [0, -1, +1]:
-        if (n, ch) not in records:
-            return None
+    total_loss = 0.0
+    results: dict[int, dict] = {}
 
-    # ── Phase 1: relax all three charge states (no grad through params) ──────
-    E_relaxed: dict[int, float] = {}
-    for ch in [0, -1, +1]:
-        E_val = _eval_E(n, ch, records, base_state, a_e_val, a_h_val,
-                         device, relax_steps, lr_relax)
-        if E_val is None or not torch.isfinite(torch.tensor(E_val)):
-            return None
-        E_relaxed[ch] = E_val
+    for n in TRAIN_SIZES:
+        es: dict[int, float] = {}
+        ok = True
+        for ch in [0, -1, +1]:
+            if (n, ch) not in records:
+                ok = False; break
+            coords = records[(n, ch)]["coords"]
+            E = eval_E(n, ch, coords, base_state, a_e, a_h,
+                       device, relax_steps, lr_relax)
+            if E is None:
+                ok = False; break
+            es[ch] = E
+        if not ok:
+            continue
 
-    EA_obs = E_relaxed[0] - E_relaxed[-1]
-    IP_obs = E_relaxed[+1] - E_relaxed[0]
-    ea_ref = ea_kcal(n)
-    ip_ref = ip_kcal(n)
+        EA = es[0] - es[-1]
+        IP = es[+1] - es[0]
+        ea_ref = ea_kcal(n)
+        ip_ref = ip_kcal(n)
+        L = ((EA - ea_ref) / SCALE) ** 2 + ((IP - ip_ref) / SCALE) ** 2
+        total_loss += L
+        results[n] = {"EA": EA, "IP": IP, "EA_ref": ea_ref, "IP_ref": ip_ref, "L": L}
 
-    # ── Phase 2: differentiable forward for anion (w.r.t. a_e) ──────────────
-    m_an, R_an = _build_model_frozen(n, -1, records, base_state, a_e_val, a_h_val, device)
-    _relax_model(m_an, R_an, relax_steps, lr_relax)
-    m_an.redox_deloc.raw_a_e.requires_grad_(True)
-    m_an.redox_deloc.raw_a_h.requires_grad_(True)
-    E_an, _ = m_an(R_an)
-
-    # ── Phase 3: differentiable forward for cation (w.r.t. a_h) ─────────────
-    m_ca, R_ca = _build_model_frozen(n, +1, records, base_state, a_e_val, a_h_val, device)
-    _relax_model(m_ca, R_ca, relax_steps, lr_relax)
-    m_ca.redox_deloc.raw_a_e.requires_grad_(True)
-    m_ca.redox_deloc.raw_a_h.requires_grad_(True)
-    E_ca, _ = m_ca(R_ca)
-
-    E_neutral_const = E_relaxed[0]  # constant (neutral has no injected carrier)
-
-    # Loss for EA and IP
-    EA_diff = (E_neutral_const - E_an - ea_ref) / SCALE
-    IP_diff = (E_ca - E_neutral_const - ip_ref) / SCALE
-    loss_n  = EA_diff ** 2 + IP_diff ** 2
-    loss_n.backward()
-
-    grad_a_e = float(m_an.redox_deloc.raw_a_e.grad or 0.0)
-    grad_a_h = float(m_ca.redox_deloc.raw_a_h.grad or 0.0)
-
-    return EA_obs, IP_obs, grad_a_e, grad_a_h
+    return total_loss, results
 
 
 # ─── main training loop ───────────────────────────────────────────────────────
@@ -179,123 +141,121 @@ def run_phase_F(
     ckpt_path: Path,
     out_ckpt: Path,
     device,
-    n_epochs: int = 60,
+    n_epochs: int = 40,
     relax_steps: int = 40,
     lr_relax: float = 5e-3,
-    lr: float = 1.0,
+    lr: float = 3.0,
+    fd_delta: float = 0.5,
     eval_every: int = 5,
 ):
-    print(f"\n── Phase F — Redox delocalization training ──────────────────────────────")
+    print(f"\n── Phase F — Redox delocalization training (finite-difference) ──────────")
     print(f"  Checkpoint:  {ckpt_path}")
-    print(f"  Epochs:      {n_epochs}  LR: {lr}")
+    print(f"  Epochs: {n_epochs}  LR: {lr}  FD delta: {fd_delta}")
 
-    ckpt  = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt       = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     base_state = dict(ckpt.get("trainable_state", ckpt))
 
     all_records = build_cluster_records(n_min=min(TRAIN_SIZES), n_max=max(TRAIN_SIZES))
     records = {(r["n"], r["charge"]): r for r in all_records if r["coords"] is not None}
 
-    # Initialize a_e = a_h = 0 (softplus(−10) ≈ 4.5e-5)
-    raw_a_e = torch.tensor(-10.0, dtype=torch.float32, requires_grad=False)
-    raw_a_h = torch.tensor(-10.0, dtype=torch.float32, requires_grad=False)
+    # Physical-space initialization: start slightly above zero
+    a_e = 0.1
+    a_h = 0.1
 
     log_rows: list[dict] = []
 
     for epoch in range(1, n_epochs + 1):
-        a_e_val = float(F.softplus(raw_a_e))
-        a_h_val = float(F.softplus(raw_a_h))
+        # ── Evaluate at current (a_e, a_h) ────────────────────────────────────
+        L0, results = compute_loss(records, base_state, a_e, a_h,
+                                    device, relax_steps, lr_relax)
 
-        total_loss  = 0.0
-        grad_a_e_acc = 0.0
-        grad_a_h_acc = 0.0
-        n_clusters  = 0
+        # ── Finite-difference gradient ─────────────────────────────────────────
+        L_ae, _ = compute_loss(records, base_state, a_e + fd_delta, a_h,
+                                device, relax_steps, lr_relax)
+        L_ah, _ = compute_loss(records, base_state, a_e, a_h + fd_delta,
+                                device, relax_steps, lr_relax)
 
-        results_epoch: dict[int, dict] = {}
+        grad_ae = (L_ae - L0) / fd_delta
+        grad_ah = (L_ah - L0) / fd_delta
 
-        for n in TRAIN_SIZES:
-            res = _train_step(n, records, base_state, a_e_val, a_h_val, device,
-                              relax_steps, lr_relax)
-            if res is None:
-                continue
-            EA, IP, g_e, g_h = res
-            ea_ref = ea_kcal(n)
-            ip_ref = ip_kcal(n)
-            total_loss += ((EA - ea_ref) / SCALE) ** 2 + ((IP - ip_ref) / SCALE) ** 2
-            grad_a_e_acc += g_e
-            grad_a_h_acc += g_h
-            n_clusters += 1
-            results_epoch[n] = {"EA": EA, "IP": IP}
+        # ── SGD update in physical space ───────────────────────────────────────
+        a_e = max(0.0, a_e - lr * grad_ae)
+        a_h = max(0.0, a_h - lr * grad_ah)
+        a_e = min(a_e, MAX_A)
+        a_h = min(a_h, MAX_A)
 
-        if n_clusters == 0:
-            print(f"  Epoch {epoch:3d}: no clusters available — stopping")
-            break
+        should_print = (epoch == 1 or epoch % eval_every == 0 or epoch == n_epochs)
+        if should_print:
+            print(f"\n  Epoch {epoch:3d}/{n_epochs}  loss={L0:.4f}"
+                  f"  a_e={a_e:.4f}  a_h={a_h:.4f}"
+                  f"  grad_ae={grad_ae:+.4f}  grad_ah={grad_ah:+.4f}")
+            print(f"    {'n':>3}  {'EA':>9}  {'EA_ref':>9}  {'EA_err':>9}"
+                  f"  {'IP':>9}  {'IP_ref':>9}  {'IP_err':>9}  {'L_n':>8}")
+            for n in TRAIN_SIZES:
+                r = results.get(n)
+                if r is None:
+                    continue
+                print(f"    {n:>3}  {r['EA']:>+9.2f}  {r['EA_ref']:>+9.2f}"
+                      f"  {r['EA']-r['EA_ref']:>+9.2f}"
+                      f"  {r['IP']:>+9.2f}  {r['IP_ref']:>+9.2f}"
+                      f"  {r['IP']-r['IP_ref']:>+9.2f}  {r['L']:>8.3f}")
 
-        # Gradient clipping
-        grad_norm = (grad_a_e_acc ** 2 + grad_a_h_acc ** 2) ** 0.5
-        if grad_norm > MAX_GRAD_NORM:
-            grad_a_e_acc *= MAX_GRAD_NORM / grad_norm
-            grad_a_h_acc *= MAX_GRAD_NORM / grad_norm
-
-        # SGD update (raw space)
-        raw_a_e = raw_a_e - lr * grad_a_e_acc
-        raw_a_h = raw_a_h - lr * grad_a_h_acc
-
-        # Clamp physical values
-        with torch.no_grad():
-            a_e_new = float(F.softplus(raw_a_e).clamp(max=MAX_A))
-            a_h_new = float(F.softplus(raw_a_h).clamp(max=MAX_A))
-
-        if epoch == 1 or epoch % eval_every == 0 or epoch == n_epochs:
-            print(f"\n  Epoch {epoch:3d}/{n_epochs}  loss={total_loss:.4f}"
-                  f"  a_e={a_e_new:.4f}  a_h={a_h_new:.4f}"
-                  f"  |grad|={grad_norm:.4f}")
-            print(f"    {'n':>3}  {'EA_pred':>9}  {'EA_ref':>9}  {'EA_err':>9}"
-                  f"  {'IP_pred':>9}  {'IP_ref':>9}  {'IP_err':>9}")
-            for n, r in sorted(results_epoch.items()):
-                ea_ref = ea_kcal(n); ip_ref = ip_kcal(n)
-                print(f"    {n:>3}  {r['EA']:>+9.2f}  {ea_ref:>+9.2f}  {r['EA']-ea_ref:>+9.2f}"
-                      f"  {r['IP']:>+9.2f}  {ip_ref:>+9.2f}  {r['IP']-ip_ref:>+9.2f}")
-
-        # Log
-        row = {"epoch": epoch, "loss": total_loss, "a_e": a_e_new, "a_h": a_h_new,
-               "grad_ae": grad_a_e_acc, "grad_ah": grad_a_h_acc}
-        for n, r in results_epoch.items():
+        row = {"epoch": epoch, "loss": L0, "a_e": a_e, "a_h": a_h,
+               "grad_ae": grad_ae, "grad_ah": grad_ah}
+        for n, r in results.items():
             row[f"EA_{n}"] = r["EA"]
             row[f"IP_{n}"] = r["IP"]
         log_rows.append(row)
 
-    # Final report
-    a_e_final = float(F.softplus(raw_a_e))
-    a_h_final = float(F.softplus(raw_a_h))
-    print(f"\n── Final parameters ──────────────────────────────────────────────────────")
-    print(f"  a_e = {a_e_final:.4f} kcal/mol")
-    print(f"  a_h = {a_h_final:.4f} kcal/mol")
+    # Final evaluation
+    L_final, results_final = compute_loss(records, base_state, a_e, a_h,
+                                           device, relax_steps, lr_relax)
+    print(f"\n── Final evaluation  a_e={a_e:.4f}  a_h={a_h:.4f}  loss={L_final:.4f} ──")
+    for n in TRAIN_SIZES:
+        r = results_final.get(n)
+        if r is None:
+            continue
+        print(f"  Ag{n}: EA={r['EA']:+.2f} (ref {r['EA_ref']:+.2f})  "
+              f"IP={r['IP']:+.2f} (ref {r['IP_ref']:+.2f})")
 
-    # Determine raw_a_e / raw_a_h for checkpoint
-    def to_inv_sp(x: float) -> float:
-        import math
-        if x <= 0:
-            return -10.0
-        return math.log(math.exp(x) - 1.0)
+    # Check for tension: Ag2/3 vs Ag5
+    if 2 in results_final and 5 in results_final:
+        ea2_err = abs(results_final[2]["EA"] - results_final[2]["EA_ref"])
+        ea5_err = abs(results_final[5]["EA"] - results_final[5]["EA_ref"])
+        ip2_err = abs(results_final[2]["IP"] - results_final[2]["IP_ref"])
+        ip5_err = abs(results_final[5]["IP"] - results_final[5]["IP_ref"])
+        print(f"\n  Tension diagnostic:")
+        print(f"    Ag2 MAE: EA={ea2_err:.1f}  IP={ip2_err:.1f}")
+        print(f"    Ag5 MAE: EA={ea5_err:.1f}  IP={ip5_err:.1f}")
+        if ea5_err < 100 and ip5_err < 200:
+            print(f"  STATUS: Ag5 significantly improved — delocalization term is working")
+        elif ea2_err > 100 or ip2_err > 100:
+            print(f"  STATUS: Ag2 degraded — structural tension between sizes")
+        else:
+            print(f"  STATUS: Ag5 still bad — delocalization alone cannot fix the catastrophe")
 
     # Save checkpoint
     out_ckpt.parent.mkdir(parents=True, exist_ok=True)
+
+    def inv_sp(x: float) -> float:
+        import math
+        if x <= 1e-8:
+            return -20.0
+        return math.log(math.exp(x) - 1.0)
+
     final_state = dict(base_state)
-    final_state["redox_deloc.raw_a_e"] = torch.tensor(to_inv_sp(a_e_final))
-    final_state["redox_deloc.raw_a_h"] = torch.tensor(to_inv_sp(a_h_final))
+    final_state["redox_deloc.raw_a_e"] = torch.tensor(inv_sp(a_e))
+    final_state["redox_deloc.raw_a_h"] = torch.tensor(inv_sp(a_h))
     torch.save({"trainable_state": final_state,
-                "a_e": a_e_final,
-                "a_h": a_h_final,
+                "a_e": a_e, "a_h": a_h,
                 "epochs_trained": n_epochs},
                out_ckpt)
     print(f"  Checkpoint → {out_ckpt}")
 
-    # Save CSV log
     csv_path = out_ckpt.with_suffix(".csv")
     if log_rows:
-        fieldnames = list(log_rows[0].keys())
         with open(csv_path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=list(log_rows[0].keys()))
             writer.writeheader()
             writer.writerows(log_rows)
     print(f"  Training log → {csv_path}")
@@ -312,8 +272,10 @@ def main():
                     default=ROOT / "results" / "sanity" / "ag2_phaseD_offset.pt")
     ap.add_argument("--out",         type=Path,
                     default=ROOT / "results" / "ag_phaseF_deloc.pt")
-    ap.add_argument("--epochs",      type=int,   default=60)
-    ap.add_argument("--lr",          type=float, default=1.0)
+    ap.add_argument("--epochs",      type=int,   default=40)
+    ap.add_argument("--lr",          type=float, default=3.0)
+    ap.add_argument("--fd-delta",    type=float, default=0.5,
+                    help="Finite-difference step size for gradient (kcal/mol)")
     ap.add_argument("--relax-steps", type=int,   default=40)
     ap.add_argument("--lr-relax",    type=float, default=5e-3)
     ap.add_argument("--eval-every",  type=int,   default=5)
@@ -335,6 +297,7 @@ def main():
         relax_steps  = args.relax_steps,
         lr_relax     = args.lr_relax,
         lr           = args.lr,
+        fd_delta     = args.fd_delta,
         eval_every   = args.eval_every,
     )
 

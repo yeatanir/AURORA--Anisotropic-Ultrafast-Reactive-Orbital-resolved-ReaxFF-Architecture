@@ -272,3 +272,45 @@ For Ag5: E_wall_d ≈ +275000, E_wall_mobile ≈ +825, E_wall_injected ≈ 0 (ne
 The d-band cores dominate 99.7% of wall energy.
 
 **Implication for enable_wall toggle:** Zeroing E_wall_Ne removes the total wall. E_wall_d is NOT subtracted separately — it is a sub-component of E_wall_Ne already included in E_coul.
+
+---
+
+## 19. Phase F — IPR delocalization term: what worked and what failed
+
+**What was implemented:** `E_redox_deloc = a_e * Σ IPR_e + a_h * Σ IPR_h` where IPR_I = Σ_α w²_{Iα}. Training used finite-difference gradients in physical space (NOT autograd through softplus, which kills the gradient — see point 20 below).
+
+**What worked (a_e term, electron delocalization):**
+- a_e converged to ~66 kcal/mol after 20 epochs
+- Ag4 EA improved: 80.5 → 39.5 (ref 39.6, essentially perfect)
+- Ag6 EA improved: 60.7 → 32.0 (ref 31.8, essentially perfect)
+- Mechanism confirmed: IPR penalty pushes injected electron outward, reducing over-stabilization of anion
+
+**What failed (a_h term, hole delocalization):**
+- a_h = 0 throughout (gradient +6.96 → increasing a_h makes loss WORSE)
+- Ag5 IP unchanged at 1238.8 (ref 138) — hole remains in deep Coulomb well
+- Root cause: adding a_h * IPR_h raises E(cation), making IP larger. The hole's re-relaxation (moving outward) doesn't overcome the direct energy increase within 40 relax steps.
+- The hole is in a LOCAL MINIMUM at r≈0.39 Å near nucleus 0. The penalty gradient is insufficient to kick it out.
+
+**Structural tensions revealed:**
+- Ag3 EA over-corrected: 67 → 27 (ref 55.3). Same a_e that fixes Ag4/Ag6 overshoots Ag3.
+- Ag5 EA improved by 60 but still 221 (ref 50). The IPR is similar across all anion cluster sizes — one coefficient can't discriminate.
+- EA and IP tensions persist: a_e improves EA (anion) but a_h cannot improve IP (cation).
+
+**Physics conclusion:**
+The Ag5/6 CATION failure requires something beyond carrier IPR penalization:
+1. The injected hole is stuck in a deep Coulomb-well local minimum that the IPR gradient cannot overcome
+2. The correct fix requires either: (a) size-dependent chemical potential for injected carriers, (b) better carrier initialization that avoids the local minimum, or (c) a soft constraint preventing the injected carrier from approaching any nucleus below a soft exclusion radius (separate from the wall term which doesn't move it)
+
+**The EA improvement is real physics.** The delocalization term does capture the correct mechanism for injected electrons. It could serve as a useful correction for EA but not IP.
+
+---
+
+## 20. Autograd through softplus near -10 is dead: use finite differences for physical-space parameters
+
+**Problem:** IPR coefficients `a_e, a_h` initialized as raw parameters with `softplus(raw)` gave |grad_raw| ≈ 3×10⁻⁴ despite large physical gradients. After 60 epochs with LR=1, physical value moved by `sigmoid(-10) × 60 × 3×10⁻⁴ ≈ 8×10⁻⁷` kcal/mol — essentially zero.
+
+**Root cause:** `d(softplus(raw))/d(raw) = sigmoid(raw)`. At raw = -10, sigmoid(-10) ≈ 4.5×10⁻⁵. The parametrization bottleneck kills the gradient.
+
+**Fix:** Work in physical space directly. Track `a_e_phys` and `a_h_phys` as plain floats. Compute the gradient using forward finite differences: `grad_ae = (L(a_e+δ, a_h) - L(a_e, a_h)) / δ` with full re-relaxation at each evaluation point. This gives the TRUE gradient including the effect of carrier re-relaxation — unlike autograd (which holds positions fixed after relaxation).
+
+**Lesson:** For parameters that affect the energy LANDSCAPE (not just a linear shift), always use finite-difference gradients that include re-relaxation. Autograd gives the gradient holding relaxed positions fixed, which can have the WRONG SIGN when re-relaxation is significant.
