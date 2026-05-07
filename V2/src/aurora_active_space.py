@@ -162,16 +162,54 @@ def initialize_carriers(
                                     R[i] + jitter(0.05), spin=alt_spin(), wall_scale=1.0)
 
     center = R.mean(dim=0)
+
+    # For injected holes: initialize at the midpoint of the nearest-neighbor pair
+    # rather than the cluster centroid.  The centroid places the hole in a shallow
+    # Coulomb basin that relaxation drags into a fully-localized state on one apex
+    # nucleus (IPR→1, IP error +1100 kcal/mol for Ag5).  The nearest-bond midpoint
+    # sits equidistant from two bonded atoms — relaxation finds the delocalized
+    # polaron minimum (IPR≈0.5, IP error <1 kcal/mol for Ag5).
+    # For Ag2 the midpoint equals the centroid, so this is backward-compatible.
+    if R.shape[0] >= 2:
+        with torch.no_grad():
+            diff = R.unsqueeze(0) - R.unsqueeze(1)             # (N, N, 3)
+            dist = diff.norm(dim=-1)                            # (N, N)
+            mids = (R.unsqueeze(0) + R.unsqueeze(1)) * 0.5     # (N, N, 3)
+            d_from_cen = (mids - center).norm(dim=-1)           # (N, N)
+            # Consider only bonded pairs (cutoff 4.5 Å); exclude diagonal.
+            bonded = (dist < 4.5) & (dist > 0.1)
+            if bonded.any():
+                # Pick the bond whose midpoint is closest to the cluster centroid.
+                # Interior bonds (e.g., central-atom–to–outer-atom in a star cluster)
+                # have midpoints near the centroid; peripheral bonds (equatorial pairs)
+                # have midpoints far from the centroid.  Starting the hole near the
+                # centroid avoids the peripheral Coulomb basin on a single apex atom.
+                d_masked = torch.where(bonded, d_from_cen,
+                                       torch.full_like(d_from_cen, 1e9))
+                flat = int(d_masked.reshape(-1).argmin().item())
+                i0, j0 = flat // R.shape[0], flat % R.shape[0]
+                hole_start = (R[i0] + R[j0]) * 0.5
+            else:
+                hole_start = center
+    else:
+        hole_start = center
+
+    # Electron: use centroid by default, but fall back to the interior bond midpoint
+    # if any nucleus sits within 1.2 Å of the centroid.  In that case the centroid
+    # is inside a Coulomb well of one atom and the electron collapses there
+    # (IPR → 1, EA error → hundreds of kcal/mol).
+    with torch.no_grad():
+        min_d_to_cen = float((R - center).norm(dim=-1).min())
+    electron_start = hole_start if min_d_to_cen < 1.2 else center
+
     for j in range(int(injected_electrons)):
-        # In deterministic mode, place at exact midpoint with no jitter so symmetric
-        # molecules (Ag2, Au2) start with a fully symmetric carrier distribution.
-        pos = center if deterministic else center + jitter(0.5)
         # ws=0.25: the midpoint is a stable equilibrium only when wall d²E/dz² >
         # |Coulomb d²E/dz²| at r/2; analysis gives ws > 0.22 for Ag₂ geometry.
+        pos = electron_start if deterministic else electron_start + jitter(0.5)
         _append_carrier(rows, -1, f"injected_electron_{j+1}", -1.0, 2.5, 1, 0.0, True,
                         pos, spin=alt_spin(), wall_scale=0.25)
     for j in range(int(injected_holes)):
-        pos = center if deterministic else center + jitter(0.5)
+        pos = hole_start if deterministic else hole_start + jitter(0.5)
         _append_carrier(rows, -1, f"injected_hole_{j+1}", +1.0, 2.5, 1, 0.0, True,
                         pos, spin=alt_spin(), wall_scale=0.25)
 

@@ -314,3 +314,91 @@ The Ag5/6 CATION failure requires something beyond carrier IPR penalization:
 **Fix:** Work in physical space directly. Track `a_e_phys` and `a_h_phys` as plain floats. Compute the gradient using forward finite differences: `grad_ae = (L(a_e+δ, a_h) - L(a_e, a_h)) / δ` with full re-relaxation at each evaluation point. This gives the TRUE gradient including the effect of carrier re-relaxation — unlike autograd (which holds positions fixed after relaxation).
 
 **Lesson:** For parameters that affect the energy LANDSCAPE (not just a linear shift), always use finite-difference gradients that include re-relaxation. Autograd gives the gradient holding relaxed positions fixed, which can have the WRONG SIGN when re-relaxation is significant.
+
+---
+
+## 21. Phase F2 — injected-carrier initialization: centroid-closest bond midpoint
+
+**Problem diagnosed (Phase F2 Part 1):**
+Test script `analysis/test_carrier_initialization.py` swept 14 starting positions for the Ag5+ cation hole carrier. The default centroid initialization gives IP_err = +1100 kcal/mol (IPR = 0.994, fully localized). Starting at bond midpoints gives IP_err = +0.17–0.69 kcal/mol (IPR ≈ 0.50, delocalized polaron). The landscape DOES contain a correct delocalized minimum — the problem was purely an optimizer basin issue.
+
+**Why centroid fails for Ag5+:** In the Ag5 cation DFT geometry, atom 0 sits exactly at the cluster centroid (0,0,0). The hole starts ON atom 0 and the Coulomb gradient drives it to collapse there (IPR→1). This is the deepest single-atom Coulomb well.
+
+**Why bond midpoints work:** Starting at the midpoint of a bond between two atoms places the hole equidistant from both nuclei. The Coulomb forces cancel, and relaxation finds the delocalized polaron minimum (IPR≈0.50, bonded pair).
+
+**Critical heuristic — centroid-closest bond, not shortest bond:**
+- Shortest bond for Ag5: peripheral equatorial bonds (1-4, 2-3), d=2.665 Å → midpoints at 2.44 Å from centroid → IP_err=+19.79 kcal/mol
+- Bonds to central atom 0 (1-0, 2-0, etc.), d=2.782 Å → midpoints at 1.39 Å from centroid → IP_err=+0.17–0.69 kcal/mol
+
+The bond whose midpoint is CLOSEST to the cluster centroid selects interior bonds (connecting to the central atom), which allow full delocalization over the cluster. Peripheral bonds trap the carrier in an off-center equatorial basin.
+
+**Electron (anion) initialization — conditional fix:**
+The same problem arises for Ag5- (anion): atom 0 is 1.03 Å from the centroid → electron collapses to it (IPR=0.942, EA_err=+231). Fix: use bond-midpoint init when any atom is within 1.2 Å of the centroid; use centroid otherwise. This reduces Ag5 EA_err from +231 to +48 without regressing Ag6 (nearest atom at 1.61 Å from centroid, centroid init already good there).
+
+**Quantitative improvement from init fix alone (Phase D checkpoint, 40 relax steps):**
+
+| Cluster | EA_err before | EA_err after | IP_err before | IP_err after |
+|---------|--------------|-------------|--------------|-------------|
+| Ag2     | +64.7        | +64.7       | −41.4        | −41.4       |
+| Ag3     | +11.7        | +11.7       | −29.0        | −32.8       |
+| Ag4     | +40.9        | +40.9       | +1.0         | +1.0        |
+| Ag5     | +231.3       | **+47.9**   | +1100.8      | **+0.7**    |
+| Ag6     | +28.9        | +28.9       | −16.5        | −19.9       |
+
+**Implementation (`aurora_active_space.py`, lines 164–214):**
+```python
+# Hole: use bond midpoint closest to centroid
+mids = (R.unsqueeze(0) + R.unsqueeze(1)) * 0.5   # (N,N,3)
+d_from_cen = (mids - center).norm(dim=-1)
+bonded = (dist < 4.5) & (dist > 0.1)
+d_masked = where(bonded, d_from_cen, 1e9)
+i0, j0 = argmin of d_masked
+hole_start = (R[i0] + R[j0]) / 2
+
+# Electron: centroid, unless an atom is within 1.2 Å of centroid
+min_d_to_cen = (R - center).norm(dim=-1).min()
+electron_start = hole_start if min_d_to_cen < 1.2 else center
+```
+
+**Backward compatibility:** For Ag2, the bond midpoint equals the centroid → no change. For clusters with no atom near the centroid, electron uses centroid as before.
+
+**Phase F2 step 4 (aniso/corr audit with new init):** E_aniso_ne and E_corr remain INACTIVE after the initialization fix. |ΔEA|, |ΔIIP| < 0.55 kcal/mol across Ag2–Ag5 when either channel is disabled. The new initialization does not activate any dormant channels.
+
+**Remaining EA errors after init fix:** Ag2: +65, Ag3: +12, Ag4: +41, Ag5: +48, Ag6: +29 kcal/mol. These are Phase D physics errors (checkpoint was trained mainly on Ag2 Coulomb terms), not initialization artifacts. Next step: re-run Phase F IPR training (a_e) with new init to see if a_e converges cleanly, a_h stays near 0, and EA improves.
+
+---
+
+## 22. Phase F reinit — EA sign flip: Phase A/D parameters invalidated by F2 init
+
+**Result (2026-05-07, Phase F IPR training rerun from Phase D checkpoint with F2 init, 40 epochs):**
+- a_e → 0 throughout (grad_ae = +0.596, positive at every epoch — increasing a_e WORSENS loss)
+- a_h → 19.42 (grad_ah consistently negative — hole delocalization penalty helps IPs)
+- Ag5 IP at epoch 1: +138.75 vs ref +138.01 (error +0.74) — catastrophe solved at initialization
+
+**EA sign flip across all clusters:**
+
+| n | EA_err (Phase F, old init) | EA_err (Phase F reinit, new init) |
+|---|---|---|
+| 2 | +65.0 | −6.9 |
+| 3 | +12.0 | −66.8 |
+| 4 | +41.0 | −41.6 |
+| 5 | +48.0 | −36.1 |
+| 6 | +29.0 | −55.2 |
+
+All EAs flipped from over-estimated to under-estimated. This is not a small correction — it is a structural inversion.
+
+**Root cause:** The Phase D eps_e = +0.316 kcal/mol was calibrated assuming the electron collapses to the nucleus (old init). That collapsed state is LOWER in energy → EA was too HIGH → positive eps_e raised E(anion) to correct it. With the F2 init the electron starts at the bond midpoint, stays delocalized, and settles in a HIGHER energy minimum → E(anion) is now too HIGH already → the +0.316 offset makes it worse.
+
+**New eps_e implied by Ag2 reinit result:**
+```
+EA_raw_new = EA_with_old_offset + eps_e_old = 17.52 + 0.316 = 17.84 kcal/mol
+eps_e_new  = EA_raw_new - EA_target         = 17.84 - 24.46 = -6.62 kcal/mol  (sign flip!)
+```
+
+**a_e = 0 is correct physics:** The IPR electron penalty was compensating for the wrong initialization (collapsed electron needing to be pushed out). With correct initialization, the electron is already delocalized — no penalty needed. a_e = 0 is the physically correct answer.
+
+**Implication for Phase A parameters:** The Phase A Coulomb parameters (wall_A, gamma_ne, gamma_ee) were trained with a collapsed electron. Those parameters encode the Coulomb physics of electrons at r ≈ 0–0.05 Å from the nucleus. With delocalized electrons (r ≈ 1–2 Å), different parameter values are needed. Simply re-solving the analytic Phase D offset will fix Ag2 but will NOT fix multi-cluster errors, because the Coulomb parameters themselves need re-training for the new electron geometry.
+
+**IP behaviour:** Ag5/6 IPs are near-perfect at epoch 1 (no training required). Ag2/3 IPs are too low (−32, −23 kcal/mol) because the neutral-vs-cation energy gap uses the same wrong Coulomb parameters.
+
+**Conclusion:** Phase A training must be repeated with the F2 initialization before Phase D solve and multi-cluster training will give correct results.

@@ -12,6 +12,9 @@ from aurora_active_space import AuroraActiveSpace, CarrierInitialization
 from aurora_carrier_offset import AuroraCarrierOffset
 from aurora_constraints import AuroraConstraints
 from aurora_coulomb import AuroraCoulomb, inv_softplus
+from aurora_dcore_pauli import AuroraDCorePauli
+from aurora_core_penetration_barrier import AuroraCorePenetrationBarrier
+from aurora_delocalization_band import AuroraDelocalizationBand
 from aurora_overlap import AuroraOverlap
 from aurora_redox_delocalization import AuroraRedoxDelocalization
 from aurora_valence import AuroraValenceCorrection
@@ -93,6 +96,16 @@ class AuroraNet(nn.Module):
         # IPR-based delocalization penalty: penalises injected-carrier localization.
         # Initialised to a_e = a_h = 0 → no effect until train_redox_deloc.py runs.
         self.redox_deloc = AuroraRedoxDelocalization(device=device)
+        # d-core Pauli repulsion from Ag 4d¹⁰ shell — injected electrons only.
+        # Gaussian density-overlap form: A_d=100, sigma_d=0.8 Å init.
+        self.dcore_pauli = AuroraDCorePauli(device=device)
+        # Multi-center delocalization band stabilization — injected electrons only.
+        # Finnis-Sinclair form: A_deloc=20, sigma_deloc=1.5 Å init.
+        self.deloc_band = AuroraDelocalizationBand(device=device)
+        # G3 core-penetration domain-of-validity barrier — injected electrons only.
+        # Smooth wall: A_c=500, r_c=0.70 Å, delta=0.10 Å init.
+        # Prevents electrons from entering the frozen Ag core (r < r_c).
+        self.core_barrier = AuroraCorePenetrationBarrier(device=device)
         self.strict_neutrality = bool(strict_neutrality)
         self.allow_net_charge = bool(allow_net_charge)
 
@@ -118,7 +131,10 @@ class AuroraNet(nn.Module):
     def forward(self, R: torch.Tensor, debug: bool = False,
                 enable_aniso_ne: bool = True, enable_corr: bool = True,
                 enable_pauli: bool = True, enable_carrier_offset: bool = True,
-                enable_wall: bool = True, enable_kin_width: bool = True):
+                enable_wall: bool = True, enable_kin_width: bool = True,
+                enable_dcore_pauli: bool = True,
+                enable_deloc_band: bool = True,
+                enable_core_barrier: bool = True):
         """Forward pass with optional energy-channel toggles for ablation studies.
 
         All enable_* flags default to True so existing callers are unaffected.
@@ -168,6 +184,15 @@ class AuroraNet(nn.Module):
         # (ownership weights depend on x).  Active only when a_e/a_h > 0.
         deloc_info = self.redox_deloc(w, active.carrier_type_id)
 
+        # d-core Pauli repulsion from 4d¹⁰ shell — injected electrons only.
+        dcore_info = self.dcore_pauli(R, active.x, active.s, active.carrier_type_id)
+
+        # Multi-center delocalization band — injected electrons only.
+        deloc_band_info = self.deloc_band(R, active.x, active.s, active.carrier_type_id)
+
+        # G3 core-penetration barrier — domain-of-validity, injected electrons only.
+        core_barrier_info = self.core_barrier(R, active.x, active.carrier_type_id)
+
         # ── Energy assembly with ablation toggles ─────────────────────────────
         zero = R.sum() * 0.0
 
@@ -192,6 +217,9 @@ class AuroraNet(nn.Module):
             + E_con
             + (offset_info["E_carrier_offset"] if enable_carrier_offset else zero)
             + deloc_info["E_redox_deloc"]
+            + (dcore_info["E_dcore_pauli"] if enable_dcore_pauli else zero)
+            + (deloc_band_info["E_deloc_band"] if enable_deloc_band else zero)
+            + (core_barrier_info["E_core_barrier"] if enable_core_barrier else zero)
         )
         breakdown = {
             "E_host": E_host,
@@ -220,6 +248,9 @@ class AuroraNet(nn.Module):
             "E_deloc_h":                  deloc_info["E_deloc_h"],
             "ipr_e_mean":                 deloc_info["ipr_e_mean"],
             "ipr_h_mean":                 deloc_info["ipr_h_mean"],
+            "E_dcore_pauli":              dcore_info["E_dcore_pauli"],
+            "E_deloc_band":               deloc_band_info["E_deloc_band"],
+            "E_core_barrier":             core_barrier_info["E_core_barrier"],
             "E_total": E_total,
         }
         info = {
