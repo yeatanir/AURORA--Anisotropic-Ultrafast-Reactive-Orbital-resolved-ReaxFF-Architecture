@@ -402,3 +402,40 @@ eps_e_new  = EA_raw_new - EA_target         = 17.84 - 24.46 = -6.62 kcal/mol  (s
 **IP behaviour:** Ag5/6 IPs are near-perfect at epoch 1 (no training required). Ag2/3 IPs are too low (−32, −23 kcal/mol) because the neutral-vs-cation energy gap uses the same wrong Coulomb parameters.
 
 **Conclusion:** Phase A training must be repeated with the F2 initialization before Phase D solve and multi-cluster training will give correct results.
+
+---
+
+## 23. Phase G modules contaminated all evaluations — default enable_* to False
+
+**Bug (2026-05-07):** `aurora_dcore_pauli`, `aurora_delocalization_band`, `aurora_core_penetration_barrier` were integrated into `aurora_net.py` with non-zero default parameters (A_d=100, A_deloc=20, A_c=500) and their `enable_*` forward flags defaulted to `True`. Because they target injected electrons only (not holes), they shifted E(anion) by +93 kcal/mol, making EA = −68 kcal/mol instead of +24.46. IP was unaffected (ΔIP = 0.000).
+
+**Impact:** Phase F reinit (Lesson 22) ran with Phase G contamination on. The reported EA sign flip and a_h climbing were artifacts of Phase G, not F2 init physics.
+
+**Fix:** Changed `enable_dcore_pauli`, `enable_deloc_band`, `enable_core_barrier` defaults to `False` in the forward signature. Phase G training scripts must explicitly pass `enable_*=True`.
+
+**Verification:** With Phase G off + Phase A locked + Ag2: EA = +24.776, IP = +185.386 (original Phase D raw values). Phase D re-solve gives eps_e = +0.315, eps_h = −5.736 (same as original — Ag2 F2 init = old init since bond midpoint = centroid for Ag2).
+
+---
+
+## 24. Carrier relaxation is a no-op in Phase A/B/D evaluation
+
+**Finding (2026-05-07):** `evaluate_ag2_physics` calls `make_sanity_groups(m, "A")` which sets ALL model parameters to `requires_grad=False` before re-enabling only Phase A Coulomb params. `model.active.x` (carrier positions) therefore has `requires_grad=False`. When `relax_electrons` is then called, `E.backward()` does NOT compute gradients for active.x → carrier positions never update. The entire Phase A/B/D training uses FROZEN carrier positions at their initialized values.
+
+**Evidence:** `evaluate_ag2_physics` gives EA=+24.46. Multi-cluster eval with proper carrier relaxation (`_relax_with_frozen_globals`) gives EA=+147.71 for the same Ag2 geometry and Phase D checkpoint.
+
+**Implication:** Phase A Coulomb parameters (wall_A, gamma_ne, gamma_ee) are calibrated for the specific INITIAL carrier positions: d-band carriers at nucleus coordinates, conduction carriers at nucleus coordinates, injected electron at centroid/bond midpoint. If carriers move from these positions, the parameters are wrong.
+
+**Multi-cluster transfer with frozen carriers (Phase D f2init, per-atom broadcasting, Phase G off):**
+
+| n | EA_err | IP_err |
+|---|--------|--------|
+| 2 | −0.00 | −0.00 |
+| 3 | −58.41 | +30.53 |
+| 4 | −28.17 | +62.22 |
+| 5 | −38.53 | +65.42 |
+| 6 | −31.87 | +40.16 |
+| 7 | −69.44 | +103.16 |
+
+Pattern: EA systematically too low (−28 to −70 kcal/mol), IP too high (+16 to +103 kcal/mol) for all Ag3+. The Ag5 IP catastrophe (Phase F2 context) is gone because frozen-carrier init now uses bond midpoint — but the Phase A Coulomb parameters were trained only on Ag2 and do not generalize.
+
+**Required fix:** Phase A multi-cluster training with Ag2–Ag6 data and frozen-carrier evaluation (matching the training protocol). This will give Coulomb parameters that generalize across cluster sizes.

@@ -132,14 +132,15 @@ class AuroraNet(nn.Module):
                 enable_aniso_ne: bool = True, enable_corr: bool = True,
                 enable_pauli: bool = True, enable_carrier_offset: bool = True,
                 enable_wall: bool = True, enable_kin_width: bool = True,
-                enable_dcore_pauli: bool = True,
-                enable_deloc_band: bool = True,
-                enable_core_barrier: bool = True):
+                enable_dcore_pauli: bool = False,
+                enable_deloc_band: bool = False,
+                enable_core_barrier: bool = False):
         """Forward pass with optional energy-channel toggles for ablation studies.
 
-        All enable_* flags default to True so existing callers are unaffected.
-        When a flag is False, that channel's contribution to E_total is zeroed,
-        but the raw value is still computed and reported in the breakdown dict.
+        Phase G modules (dcore_pauli, deloc_band, core_barrier) default to False:
+        their default parameters are non-zero and contaminate Phase A-F checkpoint
+        evaluations until explicitly trained. All other enable_* flags default True.
+        When a flag is False, that channel's energy contribution is zeroed.
         """
         active = self.active
         s = active.s
