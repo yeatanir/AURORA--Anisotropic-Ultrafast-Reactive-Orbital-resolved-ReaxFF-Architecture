@@ -439,3 +439,29 @@ eps_e_new  = EA_raw_new - EA_target         = 17.84 - 24.46 = -6.62 kcal/mol  (s
 Pattern: EA systematically too low (−28 to −70 kcal/mol), IP too high (+16 to +103 kcal/mol) for all Ag3+. The Ag5 IP catastrophe (Phase F2 context) is gone because frozen-carrier init now uses bond midpoint — but the Phase A Coulomb parameters were trained only on Ag2 and do not generalize.
 
 **Required fix:** Phase A multi-cluster training with Ag2–Ag6 data and frozen-carrier evaluation (matching the training protocol). This will give Coulomb parameters that generalize across cluster sizes.
+
+---
+
+## 25. Phase A-MC convergence plateau and structural Ag2/Ag3 tension
+
+**Result (2026-05-07):** Trained `coulomb.raw_gamma_ne`, `raw_ws_mobile`, `raw_ws_injected`, `raw_wall_A`, `overlap.raw_B_ne` jointly on Ag2–Ag6 with frozen carriers for 300 epochs. Training converged at epoch ~60 and plateaued completely by epoch ~80.
+
+**Final train MAE: EA=13.46, IP=18.16 kcal/mol.** Per-cluster final errors:
+
+| n | ΔEA | ΔIP |
+|---|-----|-----|
+| 2 | +27.5 | −38.4 |
+| 3 | −28.9 | −10.4 |
+| 4 | +2.5 | +17.3 |
+| 5 | −8.3 | +22.3 |
+| 6 | +0.0 | +2.4 |
+
+**Transfer MAE (Ag7–Ag10): EA=35.6, IP=30.5 kcal/mol** — down from ~60 kcal/mol each before Phase A-MC.
+
+**Structural tension:** Ag2 wants different Coulomb parameters than Ag3+. Ag2 is a tight diatomic (IP=179.65, much higher than larger clusters at 120–165 kcal/mol range). With a single shared Coulomb parameter set, the optimizer finds a compromise that leaves Ag2 with |ΔEA|=27.5 and |ΔIP|=38.4 while fitting Ag4/Ag6 nearly perfectly.
+
+**Interpretation:** The 4-5 scalar Coulomb parameters (+ 2 per-atom) have exhausted their capacity on this multi-cluster dataset. The remaining ~13-18 kcal/mol MAE is intrinsic to the frozen-carrier Coulomb functional form — it cannot be reduced further without either:
+1. Phase B/C overlap parameters (can break EA/IP degeneracy: A_same vs A_opp weight anion vs cation differently)
+2. Per-size carrier offsets (eps_e(n), eps_h(n)) — more degrees of freedom but loses generalization
+
+**Next step:** Phase B multi-cluster — add gamma_ee + overlap params (A_same, A_opp, w_s, w_p, w_d) to break the EA/IP degeneracy.
