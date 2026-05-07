@@ -465,3 +465,49 @@ Pattern: EA systematically too low (−28 to −70 kcal/mol), IP too high (+16 t
 2. Per-size carrier offsets (eps_e(n), eps_h(n)) — more degrees of freedom but loses generalization
 
 **Next step:** Phase B multi-cluster — add gamma_ee + overlap params (A_same, A_opp, w_s, w_p, w_d) to break the EA/IP degeneracy.
+
+---
+
+## 26. Phase G-frozen: G correction converges to zero — EA alternation is a quantum shell-filling effect
+
+**Experiment (2026-05-07):** Trained 4 analytic parameters (A_d=10→8.53, σ_d=0.80→0.56, A_deloc=5→4.11, σ_deloc=1.5→1.46) on the Phase A-MC checkpoint for 200 epochs. All parameters are drifting toward zero. **Final EA MAE = 13.76 kcal/mol — slightly WORSE than Phase A-MC (13.46).** IP MAE = 18.16 (unchanged — G only touches E_anion).
+
+**Root cause — the G correction cannot change sign between Ag2 and Ag3:**
+
+E_g = A_d · Σ exp(−r²/σ_d²) − A_deloc · √(Σ exp(−r²/σ_deloc²))
+
+For E_g to be **positive** for Ag2 (needs E_anion raised → lower EA) and **negative** for Ag3 (needs E_anion lowered → higher EA), we need:
+
+    A_d / A_deloc > deloc_Ag2 / dcore_Ag2 = 0.972 / 0.142 ≈ 6.8   (at σ_d=0.8, σ_deloc=1.5)
+
+With A_d/A_deloc satisfying this (≈10), the solution that fixes both Ag2 (error +27.5) and Ag3 (error −28.9) requires A_d ≈ 610 kcal/mol and A_deloc ≈ 61 kcal/mol. At those values:
+
+- E_g_Ag2 ≈ +27 ✓ (fixes Ag2)
+- E_g_Ag3 ≈ −29 ✓ (fixes Ag3)
+- E_g_Ag4 ≈ −46 ✗ (raises Ag4 EA by 46 kcal/mol, error was only +2.5)
+
+Fixing Ag2/Ag3 **always breaks Ag4** because σ_deloc=1.5 barely distinguishes 3-atom from 4-atom clusters.
+
+**Fundamental interpretation — quantum even-odd shell filling:**
+
+The alternating-sign EA errors (Ag2: +27.5, Ag3: −28.9, Ag4: +2.5, Ag5: −8.3, Ag6: 0.0) mirror the electron-count parity:
+
+| N | anion electrons | shell | ref EA | model EA | error |
+|---|-----------------|-------|--------|----------|-------|
+| 2 | 3 (odd, open)   | low   | 24.46  | +52.01   | +27.5 |
+| 3 | 4 (even, closed)| high  | 55.34  | +26.45   | −28.9 |
+| 4 | 5 (odd, open)   | med   | 39.65  | +42.20   | +2.5  |
+| 5 | 6 (even, closed)| high  | 50.51  | +42.24   | −8.3  |
+| 6 | 7 (odd, open)   | low   | 31.79  | +31.83   | 0.0   |
+
+Even-electron anions (Ag3, Ag5) have closed-shell pairing energy that makes them more stable → higher EA. The AURORA model assigns one injected carrier per cluster with identical functional form regardless of parity. No smooth classical function of carrier-nucleus distances can reproduce a sign flip with cluster size.
+
+**Practical ceiling:** On Ag4–Ag6 alone, EA MAE = (2.5+8.3+0.0)/3 = **3.6 kcal/mol** — the Coulomb model is working well for ≥4-atom clusters. The 13.46 kcal/mol overall MAE is dominated by the Ag2/Ag3 even-odd pair. This is the functional-form ceiling; more parameters will not reduce it.
+
+**Transfer remains poor (Ag7–10 EA MAE ≈ 31 kcal/mol):** All larger clusters systematically underestimate EA (model does not capture the growing anion stabilization with cluster size). G correction does not help because training-set tension drives A_deloc → 0.
+
+**Next steps:**
+1. Accept Phase A-MC (13.46 kcal/mol) as the frozen-carrier EA ceiling.
+2. Phase D IP fix: eps_h offset. Note IP errors also alternate in sign (Ag2: −38.4, Ag3: −10.4, Ag4: +17.3, Ag5: +22.3, Ag6: −2.4) — any uniform eps_h will only reduce the mean by ~2 kcal/mol; alternating IP errors are the same shell-filling ceiling.
+3. Consider per-size carrier offsets (eps_e(n), eps_h(n)) if accurate small-cluster EA/IP is needed — non-transferable but would serve as calibration reference.
+4. For transferability to large clusters, investigate why all Ag7–10 EAs are systematically too low (delocalization underestimated by model).
