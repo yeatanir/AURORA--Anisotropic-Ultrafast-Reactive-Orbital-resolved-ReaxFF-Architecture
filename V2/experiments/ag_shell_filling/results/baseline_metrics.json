@@ -1,0 +1,70 @@
+{
+  "source": "Phase A-MC fixture, 2026-05-07",
+  "train_sizes": [2, 3, 4, 5, 6],
+  "EA_MAE_kcal_mol": 13.46,
+  "IP_MAE_kcal_mol": 18.16,
+  "per_cluster": {
+    "2": {
+      "EA_ref": 24.46,
+      "EA_pred": 52.01,
+      "EA_err": 27.55,
+      "IP_ref": 179.65,
+      "IP_pred": 141.25,
+      "IP_err": -38.40
+    },
+    "3": {
+      "EA_ref": 55.34,
+      "EA_pred": 26.45,
+      "EA_err": -28.89,
+      "IP_ref": 163.38,
+      "IP_pred": 152.96,
+      "IP_err": -10.42
+    },
+    "4": {
+      "EA_ref": 39.65,
+      "EA_pred": 42.20,
+      "EA_err": 2.55,
+      "IP_ref": 151.35,
+      "IP_pred": 168.66,
+      "IP_err": 17.31
+    },
+    "5": {
+      "EA_ref": 50.51,
+      "EA_pred": 42.24,
+      "EA_err": -8.27,
+      "IP_ref": 138.01,
+      "IP_pred": 160.30,
+      "IP_err": 22.29
+    },
+    "6": {
+      "EA_ref": 31.79,
+      "EA_pred": 31.83,
+      "EA_err": 0.04,
+      "IP_ref": 158.04,
+      "IP_pred": 155.67,
+      "IP_err": -2.37
+    }
+  },
+  "transfer": {
+    "7": {
+      "EA_ref": 50.92,
+      "EA_pred": 16.86,
+      "EA_err": -34.06
+    },
+    "8": {
+      "EA_ref": 35.64,
+      "EA_pred": 18.27,
+      "EA_err": -17.37
+    },
+    "9": {
+      "EA_ref": 56.22,
+      "EA_pred": 19.75,
+      "EA_err": -36.47
+    },
+    "10": {
+      "EA_ref": 54.04,
+      "EA_pred": 18.08,
+      "EA_err": -35.96
+    }
+  }
+}
