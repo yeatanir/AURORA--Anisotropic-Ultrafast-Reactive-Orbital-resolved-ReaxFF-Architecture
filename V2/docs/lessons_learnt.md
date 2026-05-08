@@ -641,3 +641,50 @@ The decomposition E_error(N) = E_smooth_backbone + E_oscillatory_shell is correc
 - The smooth backbone correction (35.7 kcal/mol) is real and consistent for Ag7/9/10, but Ag8 is a magic-number outlier that requires separate treatment.
 - C4+ does not generalize to N>6 for shell oscillations: the sign of ΔEA_shell for even-N neutral clusters flips between training and transfer domains. Any shell model trained only on N=2–6 will fail at N=8.
 - Phase K partially achieves its goal: Ag7/Ag9 improve dramatically (34–36 kcal/mol). Ag8/Ag10 require either training data at N=7–10 or an explicit magic-number gate.
+
+---
+
+## 31. Phase L: metallic charging + magic-number shell — architecture incompatibility
+
+**Context:** Phase L attempted to replace Phase K's empirical threshold correction with physically motivated models: `E_charge_smooth(R,q) = q*mu(R) + q²/(2*C(R))` and `E_magic_shell(R,q) = -g(R) × Σ_M A_M × exp[-(Ne-M)²/(2σ_M²)]`. The goal was to explain the +35 kcal/mol EA offset for Ag7–10 through metallic charging physics and the jellium magic-number (M=8) effect for Ag8.
+
+**Key finding — degenerate optimization (three separate runs):**
+
+All fitting runs converged to pathological local minima regardless of initialization. Two failure modes observed:
+
+1. *A_2 explosion / γ collapse*: Optimizer drove A_2 → 10⁵ kcal/mol with narrow σ_2 ≈ 0.2 and large γ ≈ 18, making the magic shell a near-delta-function at Ne=2 visible only to the most compact cluster (Ag2). Everything else became flat and ineffective.
+
+2. *γ → 0, M=2 broad-envelope mode*: With the Phase J C4+ baseline and EA-only loss, γ collapsed to 0 (geometry gate disables), A_2 = 117 kcal/mol with σ_2 = 1.9 created a slowly-decaying Ne-Gaussian that partially cancels ChargeSmooth for small clusters. Fitted Ag3 and Ag7/9/10 correctly but failed Ag2, Ag4, Ag5, Ag6 with +20–30 kcal/mol errors.
+
+**Root cause — architectural incompatibility:**
+
+The systematic EA under-prediction for Ag7–10 (+35–41 kcal/mol) is an **AURORA training-boundary artifact**, not a physical effect. AURORA was trained on Ag2–6; its C4+ features extrapolate incorrectly outside this domain. No metallic charging or magic-number model can explain a training-artifact, because:
+
+1. `mu(Rg) = mu0 + mu1/Rg` is monotone in 1/Rg. For mu1 > 0 (standard metallic): ΔEA is **larger for smaller clusters** — opposite to what is needed (Ag7–10 need large corrections, Ag2–6 need near-zero). For mu1 < 0 (inverted): ΔEA increases with Rg, but the function range across Ag2–10 is continuous. Any function providing +40 at Rg ≈ 2.3 Å (Ag7) must provide ≥ +40 at Rg ≈ 1.27 Å (Ag2), because 1/Rg is larger at Rg = 1.27. There is no 1/Rg function that is near-zero at Rg ∈ [1.3, 2.0] and large positive at Rg ∈ [2.3, 2.8].
+
+2. The M=8 magic-shell Gaussian gives **symmetric corrections** for Ag7 (+Δ) and Ag8 (−Δ). AURORA under-predicts both Ag7 EA (+38.66) and Ag8 EA (+22.14). The symmetric constraint gives a best-case Ag7/8 MAE floor of 5.3 kcal/mol.
+
+3. The EA residuals for Ag2–6 are **oscillatory** (range: 56 kcal/mol from Ag2 to Ag3), driven by even/odd Ne parity (Ag3/Ag5 odd Ne → high EA; Ag2/Ag4/Ag6 even Ne → lower EA). This is the quantum Pauli-pairing effect — not captured by any smooth Rg-dependent or Ne-magic model.
+
+**What Phase L can and cannot explain:**
+
+- *Can*: direction of Ag7 vs Ag8 EA asymmetry (M=8 → Ag7 higher, Ag8 lower by ~±8 kcal/mol). IP > EA for same cluster from ChargeSmooth (ΔIP − ΔEA = 1/C > 0). Size-dependent charging energy trend if the systematic offset is already handled.
+- *Cannot*: the +35 kcal/mol systematic offset for N≥7 (training-domain step function). Even/odd Ne oscillations in Ag2–6. Ag7 IP error (−52.68 kcal/mol, requires ΔIP to be large negative while ChargeSmooth forces ΔIP ≥ ΔEA).
+
+**Recommended path forward (Phase M):**
+
+Keep Phase K's threshold correction for the systematic offset and add MagicShell as a per-Ne oscillation on top:
+
+    E_total = E_AURORA + C4+(frozen, Ag2–6) + E_smooth_threshold(N0=6) + E_magic_shell
+
+- C4+ handles the even/odd oscillations in the training domain.
+- The threshold smooth handles the +35 AURORA extrapolation error.
+- MagicShell adds the physically motivated Ag8 suppression (Ne=8 neutral magic) and Ag7/Ag9 enhancement (Ne=8 anion magic), capturing the within-Ag7–10 variation.
+
+This separates the concerns correctly: physical effects (magic numbers, IP > EA asymmetry) from empirical training-boundary corrections (threshold at N=6).
+
+**Rules derived:**
+
+- A smooth metallic-charging correction cannot replace an empirical training-domain threshold correction when the threshold is a model artifact, not a physical onset.
+- Before fitting a physically motivated correction model, verify that the residuals it needs to explain are actually physical (scale smoothly, have the right sign pattern). If residuals are step-like at a training boundary or oscillatory, a physical model will find a degenerate escape.
+- The magic-number shell model (MagicShell) is physically correct in form but requires an independent backbone correction for the systematic offset. It should be layered as a refinement on top of Phase K, not used as a replacement.
