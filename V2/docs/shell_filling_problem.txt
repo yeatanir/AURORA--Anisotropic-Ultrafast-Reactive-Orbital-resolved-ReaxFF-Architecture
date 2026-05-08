@@ -1,0 +1,205 @@
+AURORA V2 — Shell-Filling Problem Report
+=========================================
+Date: 2026-05-07
+Context: Ag cluster EA/IP training campaign, Phase A-MC through Phase G-frozen
+
+
+THE PROBLEM IN ONE SENTENCE
+----------------------------
+The AURORA frozen-carrier Coulomb model cannot reproduce the alternating
+electron affinity (EA) pattern of small silver clusters (Ag2–Ag6) because
+that pattern is controlled by quantum electron-pairing (even-odd shell
+filling), which has no classical analogue in terms of carrier-nucleus
+distances.
+
+
+TRAINING RESULTS
+-----------------
+Model: AuroraNet, explicit carrier, frozen-carrier protocol (Phase A-MC).
+Training set: Ag2, Ag3, Ag4, Ag5, Ag6 (DFT reference, kcal/mol).
+Best result after exhausting all available scalar/per-atom Coulomb and
+overlap parameters, carrier relaxation, and analytic G-module corrections:
+
+  EA MAE = 13.46 kcal/mol   (target: < 3 kcal/mol)
+  IP MAE = 18.16 kcal/mol
+
+Per-cluster errors (predicted − reference, kcal/mol):
+
+  Cluster | anion e-count | EA error | IP error
+  --------|---------------|----------|----------
+  Ag2     |  3  (odd)     |  +27.5   |  -38.4
+  Ag3     |  4  (even)    |  -28.9   |  -10.4
+  Ag4     |  5  (odd)     |   +2.5   |  +17.3
+  Ag5     |  6  (even)    |   -8.3   |  +22.3
+  Ag6     |  7  (odd)     |    0.0   |   -2.4
+
+Pattern: errors alternate in sign with cluster size N.
+  - Odd-electron anions (Ag2-, Ag4-, Ag6-): EA over-predicted (model makes
+    anion too stable, or neutral too unstable).
+  - Even-electron anions (Ag3-, Ag5-): EA under-predicted (model misses the
+    closed-shell pairing stabilisation of the anion).
+
+On Ag4–Ag6 only: EA MAE = 3.6 kcal/mol — the Coulomb model works well for
+larger clusters. The 13.46 kcal/mol average is dominated by the Ag2/Ag3 pair.
+
+Transfer to Ag7–Ag10 (untrained): EA MAE = 31 kcal/mol. All four clusters
+have negative errors (EA under-predicted), suggesting a growing anion
+stabilisation with cluster size is missing from the model.
+
+
+PHYSICAL ORIGIN
+----------------
+The DFT reference EAs follow the known experimental even-odd oscillation
+in silver clusters:
+
+  Ag2:  EA = 24.46 kcal/mol  (~1.06 eV)   — low   (odd anion, open shell)
+  Ag3:  EA = 55.34 kcal/mol  (~2.40 eV)   — high  (even anion, closed shell)
+  Ag4:  EA = 39.65 kcal/mol  (~1.72 eV)   — med
+  Ag5:  EA = 50.51 kcal/mol  (~2.19 eV)   — high  (even anion, closed shell)
+  Ag6:  EA = 31.79 kcal/mol  (~1.38 eV)   — low
+
+This oscillation is the classical signature of electronic shell filling
+(jellium-like magic numbers, or simply 2e closed-shell pairing in small
+clusters). Each time an even number of electrons fills a shell, the anion
+gains an extra stabilisation (~0.5–1.0 eV) not available to odd-electron
+anions.
+
+AURORA models this with ONE injected carrier per cluster. The carrier's
+energy depends only on its POSITION relative to nuclei (Coulomb, overlap,
+Pauli repulsion). There is no information about whether the remaining
+N electrons form a closed or open shell — the model is blind to parity.
+
+
+WHAT WE TRIED AND WHY IT FAILED
+---------------------------------
+
+1. Phase A-MC: scalar + per-atom Coulomb params (gamma_ne, ws_mobile,
+   ws_injected, wall_A, B_ne). Plateau at EA MAE = 13.46.
+   Reason: any global scalar shifts all EAs in the same direction;
+   opposing Ag2/Ag3 gradients cancel.
+
+2. Phase B-MC: added overlap params (gamma_ee, A_same, A_opp, w_s/p/d,
+   u_s/p/d). Stagnated immediately.
+   Reason: same gradient cancellation; overlap params shift anion and
+   cation energies uniformly.
+
+3. Phase E: carrier relaxation (let injected e- find its energy minimum).
+   EA MAE worsened to 30.82.
+   Reason: carrier relaxation uniformly over-stabilises the anion across
+   ALL clusters — no size discrimination.
+
+4. Phase G-frozen: analytic d-core Pauli + Finnis-Sinclair delocalization
+   band added to E(anion) only, 4 parameters (A_d, sigma_d, A_deloc,
+   sigma_deloc) trained by finite-difference gradient.
+   Final EA MAE = 13.76 (slightly WORSE than Phase A-MC).
+   All parameters converge toward zero (G module turns off).
+   Reason: shown by algebra below.
+
+ALGEBRAIC PROOF THAT PHASE G CANNOT FIX Ag2+Ag3 SIMULTANEOUSLY:
+
+  E_g(cluster n) = A_d * S_d(n) - A_deloc * sqrt(S_l(n))
+
+  where S_d(n) = sum_I exp(-r_I^2 / sigma_d^2)   (d-core sum)
+        S_l(n) = sum_I exp(-r_I^2 / sigma_deloc^2) (deloc sum)
+  and r_I = distance from injected carrier to nucleus I.
+
+  Frozen carrier positions (carrier at centroid):
+    Ag2: r = 1.30 A from each of 2 Ag  -> S_d = 0.142, sqrt(S_l) = 0.972
+    Ag3: r = 1.62 A from each of 3 Ag  -> S_d = 0.050, sqrt(S_l) = 0.969
+    Ag4: r = 1.85 A from each of 4 Ag  -> S_d = 0.019, sqrt(S_l) = 0.936
+  (at sigma_d=0.8, sigma_deloc=1.5)
+
+  For E_g(Ag2) > 0 (need to lower Ag2 EA by 27.5):
+      A_d * 0.142 > A_deloc * 0.972  =>  A_d/A_deloc > 6.85
+
+  Solving for the pair (A_d, A_deloc) that fixes BOTH Ag2 and Ag3:
+      A_d ~= 610 kcal/mol,  A_deloc ~= 61 kcal/mol
+
+  At those values:
+      E_g(Ag4) = 610*0.019 - 61*0.936 = 11.6 - 57.1 = -45.5 kcal/mol
+      => Ag4 EA increases by 45.5  (error was +2.5 -> becomes +48)
+
+  No (A_d, sigma_d, A_deloc, sigma_deloc) in physically reasonable ranges
+  can satisfy all three simultaneously because sqrt(S_l) barely changes
+  between 3-atom and 4-atom clusters (0.969 vs 0.936).
+
+
+THE CORE QUESTION FOR LITERATURE SEARCH
+-----------------------------------------
+How do empirical or machine-learned interatomic potentials (force fields,
+MLIP, tight-binding models) correctly reproduce the even-odd oscillation
+in electron affinity of small metal clusters?
+
+Sub-questions:
+  (a) Is there a CLASSICAL functional form (possibly involving coordination
+      number, electron count, or effective medium theory) that captures
+      closed-shell pairing energy without explicit many-body quantum mechanics?
+
+  (b) Do second-moment or Finnis-Sinclair potentials naturally reproduce
+      the oscillation, or do they also fail at N=2,3?
+
+  (c) How do charge-equilibration (QEq) or fluctuating-charge models
+      (ReaxFF, EEM, DDEC) handle EA oscillation? Is EA accuracy reported
+      for small clusters in those papers?
+
+  (d) Tight-binding (TB) and extended Huckel models include an explicit
+      HOMO-LUMO gap and orbital filling. Can a TB layer be added on top of
+      a classical FF to supply the pairing correction, with the FF handling
+      repulsion and long-range electrostatics?
+
+  (e) For MLIP (NequIP, MACE, SchNet, PaiNN, DimeNet), do equivariant GNN
+      descriptors implicitly capture even-odd shell filling without explicit
+      electron counting? Are there benchmark EA/IP results for Ag2–Ag10?
+
+  (f) Effective Core Potential analogues for force fields — is there a known
+      "pseudo-pairing energy" term that can be added to a classical model
+      to mimic Hund's-rule pairing at low computational cost?
+
+  (g) What is the current state of the art for cluster EA/IP with reactive
+      force fields (ReaxFF, eReaxFF, COMB3)? What accuracy do they achieve
+      on Ag2–Ag10?
+
+
+SEARCH KEYWORDS (suggested)
+------------------------------
+  - "silver cluster electron affinity" DFT benchmark Ag2 Ag3 Ag4 even-odd
+  - "metal cluster EA IP force field" OR "reactive potential"
+  - "even-odd oscillation ionization potential cluster classical model"
+  - "charge equilibration electron affinity small cluster" ReaxFF OR EEM
+  - "tight-binding force field hybrid" cluster electronic structure
+  - "MLIP equivariant electron affinity silver gold cluster"
+  - "Finnis-Sinclair electron counting" OR "embedded atom EA/IP"
+  - "jellium model silver cluster" force field analogue
+  - "pairing energy classical potential" OR "closed-shell stabilisation"
+  - "MACE NequIP SchNet silver cluster" electron affinity benchmark
+  - "eReaxFF silver" OR "ReaxFF Ag cluster" electron affinity
+  - "fluctuating charge model" (QEq, QTPIE, ACKS2) cluster ionization
+  - "effective one-electron model cluster EA" tight-binding parameterisation
+
+
+WHAT A SOLUTION WOULD NEED TO PROVIDE
+----------------------------------------
+Minimum requirements:
+  1. A functional form F(geometry, electron_count_parity) that gives
+     different E(anion) for even vs odd anion-electron counts.
+  2. Must be differentiable with respect to nuclear positions (for MD).
+  3. Should not require an explicit Schrodinger equation solve per step.
+  4. Compatible with the existing AURORA Coulomb + Pauli infrastructure.
+
+Ideal requirements:
+  1. Transferable from Ag2–Ag6 to Ag7–Ag20 without per-cluster fitting.
+  2. Consistent with bulk Ag (lattice constant, cohesive energy, elastic).
+  3. Applicable to Au clusters (planned AURORA target after Ag).
+
+
+CURRENT FALLBACK POSITION
+---------------------------
+If no classical solution is found:
+  - Accept Phase A-MC (EA MAE = 13.46 for Ag2–Ag6, 3.6 for Ag4–Ag6) as
+    the training ceiling.
+  - Add per-cluster-size offsets (eps_e(n), eps_h(n)) as a non-transferable
+    calibration layer for Ag2, Ag3 specifically.
+  - Focus parameter development on Ag4+ clusters where the Coulomb model
+    works and transferability to Ag7–Ag20 can be improved.
+  - Compare against eReaxFF Ag results (PDF available: eReaxFF_SI_8-12-2020.pdf)
+    to benchmark our floor against the current reactive-FF state of the art.

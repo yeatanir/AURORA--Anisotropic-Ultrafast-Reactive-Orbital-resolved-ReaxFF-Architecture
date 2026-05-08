@@ -511,3 +511,54 @@ Even-electron anions (Ag3, Ag5) have closed-shell pairing energy that makes them
 2. Phase D IP fix: eps_h offset. Note IP errors also alternate in sign (Ag2: −38.4, Ag3: −10.4, Ag4: +17.3, Ag5: +22.3, Ag6: −2.4) — any uniform eps_h will only reduce the mean by ~2 kcal/mol; alternating IP errors are the same shell-filling ceiling.
 3. Consider per-size carrier offsets (eps_e(n), eps_h(n)) if accurate small-cluster EA/IP is needed — non-transferable but would serve as calibration reference.
 4. For transferability to large clusters, investigate why all Ag7–10 EAs are systematically too low (delocalization underestimated by model).
+
+---
+
+## 27. Phase H forensic: parity flip is real, but the correction must be charge-aware
+
+**Context:** Phases A–C implemented three additive shell corrections (parity/pairing, jellium/shape, TB C1 residual). All three delivered EA MAE ≈ 8–11 kcal/mol but failed to flip the Ag₂/Ag₃ ordering.
+
+**Forensic result (phase_h_forensic.py):**
+
+Section 1: ungated parity correction flips Ag₂/Ag₃ at Δ = 15 kcal/mol (analytic prediction 12.75). The mechanism is correct. Required Δ ≈ 28.2 kcal/mol to match the reference gap.
+
+Section 3: TB C1 residual (ungated) flips ordering at w_TB = 1.0 — but the amplitude is asymmetric. Per unit of w_TB, Ag₂ gets −29.7 kcal/mol while Ag₃ gets only +4.9 kcal/mol. At the flip point, Ag₃ EA is only 31 kcal/mol vs ref 55 kcal/mol.
+
+**Root cause:** The C1 curvature residual derives amplitude from the HOMO-LUMO gap. Ag₂ neutral has gap 2.57 eV (large curvature → large C1) while Ag₃ anion has gap 0.36 eV (small curvature → small C1). The correction is inherently asymmetric in amplitude.
+
+**Key diagnostic:** Pure P_even(N_e) cannot distinguish (NAg=3, q=−1, Ne=4) from (NAg=4, q=0, Ne=4). Both have the same parity. Any correction based solely on P_even treats them identically and therefore simultaneously hurts Ag₄/Ag₆ while fixing Ag₂/Ag₃.
+
+**Rule:** Before any joint refit, verify that the proposed shell module has sufficient raw expressive power (ungated) to produce the required amplitude. Only proceed to fitting if the scan passes.
+
+---
+
+## 28. Phase I: charge-aware TB shell (C4) — first correct EA ordering
+
+**Context:** Phase I introduced the C4 charge-aware TB shell residual:
+
+    E_shell = a₀ + a₁·(E_band/100) + a₂·gap + a₃·P_even
+            + a₄·q + a₅·(q·P_even) + a₆·(NAg·P_even) + a₇·(Rg·P_even)
+
+**Result (fit_phase_i.py, 3000 epochs, Ag₂–Ag₆):**
+
+    EA MAE = 1.81 kcal/mol (from 13.46 — 87% reduction)
+    IP MAE = 19.20 kcal/mol (unchanged from 18.16 baseline)
+    Ordering: Ag₃ > Ag₂ ✓, Ag₅ > Ag₄ ✓ (both true local EA maxima)
+
+**Why it worked:** The q×P_even and NAg×P_even features distinguish states with the same Ne but different (NAg, q). Fitted corrections:
+- Ag₃⁻ (NAg=3, q=−1, Ne=4): EA shift = +24.8 kcal/mol
+- Ag₄⁰ (NAg=4, q=0, Ne=4): EA shift = −1.6 kcal/mol
+
+**Two unresolved problems:**
+
+1. IP is not improved. Cation states involve different parity transitions; a single C4 expression cannot simultaneously fix EA and IP without separate treatment of q=+1 terms.
+
+2. Transfer is not validated. Shell contributions for Ag₇–Ag₁₀ grow with cluster size via the NAg×P_even term (Ag₈: +20, Ag₁₀: +41 kcal/mol). These may be physically wrong — the Phase A-MC baseline for Ag₇–Ag₁₀ must be evaluated before conclusions about transfer can be drawn.
+
+**Rules derived:**
+
+- A charge-aware shell model (distinguishing NAg, q, Ne) is necessary. P_even alone is not sufficient.
+- The C4 model with 10 parameters fits 5 clusters (10 observations) — barely determined. Regularization is load-bearing; change lambda carefully.
+- Before claiming transfer, always load the actual baseline predictions for the transfer set. Do not judge transfer from shell contributions alone.
+- IP and EA shell models may need separate feature weights because EA/IP parity transitions are not symmetric (adding vs. removing an electron).
+- Add a size/bulk gate or per-atom penalty to prevent shell energies from growing with cluster size: L_size = λ_N · Σ(E_shell(N)/N)². Else the model will extrapolate incorrectly to large N.
