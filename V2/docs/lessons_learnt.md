@@ -562,3 +562,82 @@ Section 3: TB C1 residual (ungated) flips ordering at w_TB = 1.0 — but the amp
 - Before claiming transfer, always load the actual baseline predictions for the transfer set. Do not judge transfer from shell contributions alone.
 - IP and EA shell models may need separate feature weights because EA/IP parity transitions are not symmetric (adding vs. removing an electron).
 - Add a size/bulk gate or per-atom penalty to prevent shell energies from growing with cluster size: L_size = λ_N · Σ(E_shell(N)/N)². Else the model will extrapolate incorrectly to large N.
+
+---
+
+## 29. Phase J: C4+ cation features fix IP; transfer fails at large N due to backbone error
+
+**Context:** Phase J extended C4 to C4+ (11 features) by adding cation-specific terms (`1_cation`, `q+×P_even`, `q+×gap_eV`, `q+×NAg×P_even`). A four-step Phase J sequence evaluated the Phase A-MC baseline on Ag7–10 and retrained C4+.
+
+**Results (Ag₂–Ag₆ training):**
+
+    EA MAE = 1.85 kcal/mol (Phase I: 1.81 — maintained)
+    IP MAE = 4.04 kcal/mol (Phase I: 19.20 — 79% reduction)
+    Ordering: Ag₃ > Ag₂ ✓, Ag₅ > Ag₄ ✓
+
+**Phase A-MC baseline on Ag7–10:**
+
+    EA baseline: 12–15 kcal/mol for all (DFT refs: 36–56)
+    Backbone under-estimate: ~30–42 kcal/mol — systematic, NOT even-odd
+
+**Transfer (C4+, Ag7–10):**
+
+    Ag7: EA_err = −44 kcal/mol (catastrophic)
+    Ag8: EA_err = −4.9 kcal/mol (accidentally good)
+    Ag9: EA_err = −62 kcal/mol (catastrophic)
+    Ag10: EA_err = −3.5 kcal/mol (accidentally good)
+
+**Why odd clusters fail:** Ag7/Ag9 have Ne_anion = 8/10 (even, P=1), so C4+ gives negative EA_shell (correct parity but wrong sign) on top of the already −38 to −42 kcal/mol backbone deficit. Ag8/Ag10 accidentally benefit from a large positive EA_shell that partially compensates the backbone error.
+
+**Energy consistency:** Ag2 and Ag5 consistency |E_sh(+) − 2·E_sh(0) + E_sh(−)| = 65.1 and 31.4 kcal/mol — large cancellation, indicating the model fits EA/IP correctly but individual state energies are not physically meaningful.
+
+**Rules derived:**
+
+- C4+ is necessary and sufficient for Ag2–6 EA/IP with correct IP (lesson: C4 without cation features cannot fit IP independently).
+- The Phase A-MC backbone systematically underestimates EA for N≥7 by ~35 kcal/mol. This is a Coulomb charge parametrisation limitation, not a shell effect.
+- Transfer quality cannot be judged from training error alone. Always evaluate the transfer clusters explicitly before claiming transferability.
+- "Accidentally good" transfer (Ag8/Ag10) can obscure underlying architectural failure — check Ag7/Ag9 which have the wrong sign.
+
+---
+
+## 30. Phase K: smooth delocalization backbone correction — diagnosis and limits
+
+**Context:** Phase K implemented a two-stage correction: E_total = E_AURORA + E_smooth_deloc + E_shell_osc, where E_smooth_deloc = −I_anion(q) × A × f_size(N) × f_compact(Rg) captures the smooth backbone under-estimation for N≥7.
+
+**Mathematical constraint found:**
+
+    f_size(N) = 1 − exp(−(N−1)/Ns)  →  f_size(6)/f_size(7) ≥ 5/6
+
+No value of Ns can simultaneously give a small correction at N=6 (residual −0.04 kcal/mol) and a large correction at N=7 (residual +38.66 kcal/mol). The formula is insufficient without a threshold.
+
+**Fix:** A fixed threshold N0=6 (training domain boundary):
+    f_size(N) = 1 − exp(−max(N−N0, 0)/Ns)
+
+This sets f_size=0 for N≤6 (training clusters unchanged) and activates for N≥7.
+
+**Results (N0=6, Ag2–6 training preserved, Ag7–10 transfer):**
+
+    K2 EA MAE = 1.84 kcal/mol  (Phase J: 1.85 — preserved)
+    K2 IP MAE = 4.02 kcal/mol  (Phase J: 4.04 — preserved)
+    Smooth amplitude: A = 71.4 kcal/mol (ΔEA_smooth ≈ +35.7 for all N>6)
+    Ag7 transfer: −9.6 kcal/mol  (Phase J: −44.1, improvement: +34.5)
+    Ag9 transfer: −26.0 kcal/mol (Phase J: −62.0, improvement: +36.0)
+    Ag8 transfer: +30.8 kcal/mol (Phase J: −4.9, worsened by 35.7)
+    Ag10 transfer: +32.2 kcal/mol (Phase J: −3.5, worsened by 35.7)
+
+**Why Ag8/Ag10 worsen:**
+- Ag8 (Ne_neutral=8) is a quantum magic-number cluster (jellium 1s²1p⁶). Its EA is anomalously LOW (35.6 kcal/mol) compared to the ~50 kcal/mol trend for Ag7/9/10.
+- The smooth correction gives +35.7 to ALL N>6 (Ns→0, saturating immediately). This over-corrects Ag8 by +13.6 kcal/mol.
+- After over-correction, C4+ must subtract for Ag8. But C4+ trained on Ag2–6 extrapolates the wrong sign (NAg×P_even feature grows positively with N, whereas Ag8 needs negative ΔEA_shell).
+
+**Architecture insight:**
+The decomposition E_error(N) = E_smooth_backbone + E_oscillatory_shell is correct at the conceptual level, but the oscillatory shell amplitude and pattern at N=7–10 does not match what C4+ learned from N=2–6. Specifically:
+- For even-N neutral clusters (Ne_neutral even): ΔEA_shell increases with N in training (Ag2: −27, Ag4: −2, Ag6: 0). Extrapolating to Ag8 gives large positive → wrong.
+- Ag8 magic-number low EA requires a NEGATIVE shell correction but C4+ gives positive.
+
+**Rules derived:**
+
+- If the backbone error has a step-like onset at the training boundary (N≤6 zero, N≥7 large), always add a threshold N0 to f_size. Without it, the correction contaminates the training domain.
+- The smooth backbone correction (35.7 kcal/mol) is real and consistent for Ag7/9/10, but Ag8 is a magic-number outlier that requires separate treatment.
+- C4+ does not generalize to N>6 for shell oscillations: the sign of ΔEA_shell for even-N neutral clusters flips between training and transfer domains. Any shell model trained only on N=2–6 will fail at N=8.
+- Phase K partially achieves its goal: Ag7/Ag9 improve dramatically (34–36 kcal/mol). Ag8/Ag10 require either training data at N=7–10 or an explicit magic-number gate.
