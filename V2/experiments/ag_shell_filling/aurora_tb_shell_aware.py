@@ -210,6 +210,70 @@ class ChargeAwareTBShell(nn.Module):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# C4+ — Charge-aware TB shell with cation-specific features (IP treatment)
+# ─────────────────────────────────────────────────────────────────────────────
+
+FEATURE_NAMES_PLUS = FEATURE_NAMES + [
+    "1_cation",        # [7]  indicator: 1 if q=+1 else 0
+    "q+*P_even",       # [8]  cation-parity interaction
+    "q+*gap_eV",       # [9]  cation-gap interaction
+    "q+*NAg*P_even",   # [10] cation-size-parity interaction
+]
+N_FEATURES_PLUS = 11
+
+
+class ChargeAwareTBShellPlus(ChargeAwareTBShell):
+    """C4+: C4 extended with cation-specific features for IP treatment.
+
+    Additional features beyond C4:
+        1_cation        = 1 if q==+1, else 0
+        q+*P_even       = 1_cation * P_even
+        q+*gap_eV       = 1_cation * gap_eV   (differentiable through eigh)
+        q+*NAg*P_even   = 1_cation * NAg * P_even
+
+    The cation indicator allows the model to assign independent coefficients to
+    IP-relevant (cation) states without conflating with EA-relevant (anion) states.
+
+    Example:
+        Ag3⁺ (NAg=3, q=+1, Ne=2, P=1):  1_cation=1, q+*P=1, q+*NAg*P=3
+        Ag4⁰ (NAg=4, q=0,  Ne=4, P=1):  1_cation=0, q+*P=0, q+*NAg*P=0
+    """
+
+    N_FEATURES = N_FEATURES_PLUS
+
+    def __init__(self, **tb_kwargs):
+        # Call nn.Module.__init__ directly to avoid double-registering _tb
+        nn.Module.__init__(self)
+        self._tb = TBShellCorrection(w_tb=1.0, **tb_kwargs)
+        self._tb.w_tb.requires_grad_(False)
+        self.weights = nn.Parameter(torch.zeros(self.N_FEATURES))
+        self.bias    = nn.Parameter(torch.zeros(1))
+
+    def extract_features(
+        self, positions: torch.Tensor, n_atoms: int, charge: int
+    ) -> tuple[torch.Tensor, dict]:
+        """C4 features plus cation-specific features."""
+        # Base C4 features (first 7)
+        f_base, info = super().extract_features(positions, n_atoms, charge)
+
+        gap = f_base[1]  # gap_eV (differentiable)
+        P_t = torch.tensor(float(info["P_even"]), dtype=torch.float32)
+        N_t = torch.tensor(float(n_atoms), dtype=torch.float32)
+        q_plus = torch.tensor(1.0 if charge == +1 else 0.0, dtype=torch.float32)
+
+        f_extra = torch.stack([
+            q_plus,              # [7]  1_cation
+            q_plus * P_t,        # [8]  q+*P_even
+            q_plus * gap,        # [9]  q+*gap_eV
+            q_plus * N_t * P_t,  # [10] q+*NAg*P_even
+        ])
+
+        features = torch.cat([f_base, f_extra])
+        info["1_cation"] = int(charge == +1)
+        return features, info
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # C3 — Gap-weighted parity shell (simpler reference model)
 # ─────────────────────────────────────────────────────────────────────────────
 
