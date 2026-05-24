@@ -19,6 +19,7 @@ from aurora_overlap import AuroraOverlap
 from aurora_redox_delocalization import AuroraRedoxDelocalization
 from aurora_spline import AuroraNESplineCorrection
 from aurora_tb_charging import AuroraTBCharging
+from aurora_tb_metallic_response import AuroraTBMetallicResponse
 from aurora_tb_shell import AuroraTBShell
 from aurora_valence import AuroraValenceCorrection
 
@@ -126,6 +127,11 @@ class AuroraNet(nn.Module):
         self.tb_charging = AuroraTBCharging(tb=self.tb_shell, device=device)
         self.tb_charging.weights.requires_grad_(False)
         self.tb_charging.bias.requires_grad_(False)
+        # V2_TB_MetallicResponse trial: stronger no-explicit-size charging
+        # layer from TB softness/IPR and geometric capacitance proxies.
+        self.tb_metallic_response = AuroraTBMetallicResponse(tb=self.tb_shell, device=device)
+        self.tb_metallic_response.weights.requires_grad_(False)
+        self.tb_metallic_response.bias.requires_grad_(False)
         self.strict_neutrality = bool(strict_neutrality)
         self.allow_net_charge = bool(allow_net_charge)
 
@@ -158,6 +164,7 @@ class AuroraNet(nn.Module):
                 enable_ne_spline: bool = False,
                 enable_tb_shell: bool = False,
                 enable_tb_charging: bool = False,
+                enable_tb_metallic_response: bool = False,
                 cluster_charge: Optional[int] = None,
                 tb_bo_mode: str = "off",
                 tb_qeff_mode: str = "off"):
@@ -235,6 +242,7 @@ class AuroraNet(nn.Module):
             qeff_mode=tb_qeff_mode,
         )
         tb_charging_info = self.tb_charging(R, charge=q_cluster)
+        tb_metallic_info = self.tb_metallic_response(R, charge=q_cluster)
 
         # ── Energy assembly with ablation toggles ─────────────────────────────
         zero = R.sum() * 0.0
@@ -266,6 +274,7 @@ class AuroraNet(nn.Module):
             + (ne_spline_info["E_ne_spline"] if enable_ne_spline else zero)
             + (tb_shell_info["E_tb_shell"] if enable_tb_shell else zero)
             + (tb_charging_info["E_tb_charging"] if enable_tb_charging else zero)
+            + (tb_metallic_info["E_tb_metallic_response"] if enable_tb_metallic_response else zero)
         )
         breakdown = {
             "E_host": E_host,
@@ -300,6 +309,7 @@ class AuroraNet(nn.Module):
             "E_ne_spline":                ne_spline_info["E_ne_spline"],
             "E_tb_shell":                 tb_shell_info["E_tb_shell"],
             "E_tb_charging":              tb_charging_info["E_tb_charging"],
+            "E_tb_metallic_response":     tb_metallic_info["E_tb_metallic_response"],
             "E_total": E_total,
         }
         info = {
@@ -311,5 +321,6 @@ class AuroraNet(nn.Module):
             "valence_shift": val_info["valence_shift"],
             "tb_shell": tb_shell_info["info"],
             "tb_charging": tb_charging_info["info"],
+            "tb_metallic_response": tb_metallic_info["info"],
         }
         return E_total, info

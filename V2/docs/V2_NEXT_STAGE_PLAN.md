@@ -185,3 +185,36 @@ Promote no layer until it passes:
 - finite force tests;
 - short NVE drift tests for force-consistent modes;
 - no explicit size feature required for transfer.
+
+## Current Next Move
+
+After the host-BO ablation, the next useful path is metallic response plus
+charged-basin force data.
+
+Implemented:
+
+- `AuroraTBMetallicResponse`, wired into `AuroraNet` as a disabled/frozen
+  channel.
+- `training/train_v2_tb_metallic_response_trial.py`.
+- `data/orca/generate_ag_charged_basin.py`.
+
+Best electronic-only Ag2-22 result so far:
+
+| Model | EA MAE Ag2-22 | IP MAE Ag2-22 | EA MAE Ag7-22 | IP MAE Ag7-22 |
+|---|---:|---:|---:|---:|
+| TB shell only | 15.959 | 24.799 | 15.886 | 26.540 |
+| shell+metallic v2 | 13.700 | 23.146 | 13.935 | 24.855 |
+
+Interpretation:
+
+- Metallic response helps, but Ag7-22 IP remains too high.
+- This supports the charged-basin diagnosis: the residual electronic layer is
+  no longer enough by itself.
+- The Ag2 ORCA debug set validates the force-data pipeline: 8/8 jobs terminated
+  normally and all `.engrad` files parse.
+
+Next gate:
+
+- run the generated 90-job Ag2-6 ORCA set when the workstation can be occupied;
+- parse the resulting gradients;
+- add charged-basin RMSD and force/geometry training before broad host unfreeze.
