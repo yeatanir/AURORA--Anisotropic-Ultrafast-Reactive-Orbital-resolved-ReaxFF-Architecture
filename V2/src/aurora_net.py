@@ -17,6 +17,9 @@ from aurora_core_penetration_barrier import AuroraCorePenetrationBarrier
 from aurora_delocalization_band import AuroraDelocalizationBand
 from aurora_overlap import AuroraOverlap
 from aurora_redox_delocalization import AuroraRedoxDelocalization
+from aurora_spline import AuroraNESplineCorrection
+from aurora_tb_charging import AuroraTBCharging
+from aurora_tb_shell import AuroraTBShell
 from aurora_valence import AuroraValenceCorrection
 
 
@@ -76,9 +79,11 @@ class AuroraNet(nn.Module):
                  carrier_init: CarrierInitialization,
                  host: Optional[nn.Module] = None,
                  strict_neutrality: bool = False,
-                 allow_net_charge: bool = False):
+                 allow_net_charge: bool = False,
+                 cluster_charge: int = 0):
         super().__init__()
         self.elements = list(elements)
+        self.cluster_charge = int(cluster_charge)
         self.active = AuroraActiveSpace(carrier_init)
         self.register_buffer("Z_coul", carrier_init.Z_coul.clone())
         self.host = host if host is not None else ZeroHost()
@@ -106,6 +111,21 @@ class AuroraNet(nn.Module):
         # Smooth wall: A_c=500, r_c=0.70 Å, delta=0.10 Å init.
         # Prevents electrons from entering the frozen Ag core (r < r_c).
         self.core_barrier = AuroraCorePenetrationBarrier(device=device)
+        # V2_Spline trial: optional carrier-type-aware Ne residual.  Coefficients
+        # are zero and frozen by default, so existing checkpoints/evaluations are
+        # unchanged unless a trial explicitly thaws and enables this channel.
+        self.ne_spline = AuroraNESplineCorrection(device=device)
+        self.ne_spline.coeff.requires_grad_(False)
+        # V2_TB_Shell trial: cheap MO/electron-filling correction.  Zero and
+        # frozen by default; enable explicitly in trial phases.
+        self.tb_shell = AuroraTBShell(device=device)
+        self.tb_shell.weights.requires_grad_(False)
+        self.tb_shell.bias.requires_grad_(False)
+        # V2_TB_Charging trial: charge/capacitance-like correction derived from
+        # TB spectrum and geometric extent, with no explicit size feature.
+        self.tb_charging = AuroraTBCharging(tb=self.tb_shell, device=device)
+        self.tb_charging.weights.requires_grad_(False)
+        self.tb_charging.bias.requires_grad_(False)
         self.strict_neutrality = bool(strict_neutrality)
         self.allow_net_charge = bool(allow_net_charge)
 
@@ -134,7 +154,11 @@ class AuroraNet(nn.Module):
                 enable_wall: bool = True, enable_kin_width: bool = True,
                 enable_dcore_pauli: bool = False,
                 enable_deloc_band: bool = False,
-                enable_core_barrier: bool = False):
+                enable_core_barrier: bool = False,
+                enable_ne_spline: bool = False,
+                enable_tb_shell: bool = False,
+                enable_tb_charging: bool = False,
+                cluster_charge: Optional[int] = None):
         """Forward pass with optional energy-channel toggles for ablation studies.
 
         Phase G modules (dcore_pauli, deloc_band, core_barrier) default to False:
@@ -194,6 +218,14 @@ class AuroraNet(nn.Module):
         # G3 core-penetration barrier — domain-of-validity, injected electrons only.
         core_barrier_info = self.core_barrier(R, active.x, active.carrier_type_id)
 
+        # V2_Spline Ne residual — disabled by default and zero-initialised.
+        ne_spline_info = self.ne_spline(R, active.x, active.c0, c1, C2, active.carrier_type_id)
+
+        # V2_TB_Shell electron-filling residual — disabled by default.
+        q_cluster = self.cluster_charge if cluster_charge is None else int(cluster_charge)
+        tb_shell_info = self.tb_shell(R, charge=q_cluster)
+        tb_charging_info = self.tb_charging(R, charge=q_cluster)
+
         # ── Energy assembly with ablation toggles ─────────────────────────────
         zero = R.sum() * 0.0
 
@@ -221,6 +253,9 @@ class AuroraNet(nn.Module):
             + (dcore_info["E_dcore_pauli"] if enable_dcore_pauli else zero)
             + (deloc_band_info["E_deloc_band"] if enable_deloc_band else zero)
             + (core_barrier_info["E_core_barrier"] if enable_core_barrier else zero)
+            + (ne_spline_info["E_ne_spline"] if enable_ne_spline else zero)
+            + (tb_shell_info["E_tb_shell"] if enable_tb_shell else zero)
+            + (tb_charging_info["E_tb_charging"] if enable_tb_charging else zero)
         )
         breakdown = {
             "E_host": E_host,
@@ -252,6 +287,9 @@ class AuroraNet(nn.Module):
             "E_dcore_pauli":              dcore_info["E_dcore_pauli"],
             "E_deloc_band":               deloc_band_info["E_deloc_band"],
             "E_core_barrier":             core_barrier_info["E_core_barrier"],
+            "E_ne_spline":                ne_spline_info["E_ne_spline"],
+            "E_tb_shell":                 tb_shell_info["E_tb_shell"],
+            "E_tb_charging":              tb_charging_info["E_tb_charging"],
             "E_total": E_total,
         }
         info = {
@@ -261,5 +299,7 @@ class AuroraNet(nn.Module):
             "Q_eff": Q_eff,
             "n_e": n_e,
             "valence_shift": val_info["valence_shift"],
+            "tb_shell": tb_shell_info["info"],
+            "tb_charging": tb_charging_info["info"],
         }
         return E_total, info

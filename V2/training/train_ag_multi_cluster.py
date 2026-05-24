@@ -229,7 +229,8 @@ def build_agn(coords: list, charge: int, device) -> tuple[AuroraNet, torch.Tenso
     )
     model = AuroraNet(elements, init, host=host,
                       strict_neutrality=(charge == 0),
-                      allow_net_charge=(charge != 0)).to(device)
+                      allow_net_charge=(charge != 0),
+                      cluster_charge=charge).to(device)
     return model, R
 
 
