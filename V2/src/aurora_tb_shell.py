@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Dict, Tuple
 
 import torch
@@ -20,8 +21,15 @@ def parity_projector(n_electrons: int) -> int:
     return 1 if int(n_electrons) % 2 == 0 else 0
 
 
-def cosine_cutoff(r: torch.Tensor, r_on: float, r_cut: float) -> torch.Tensor:
-    tr = 0.5 * (1.0 + torch.cos(math.pi * (r - r_on) / (r_cut - r_on + 1e-8)))
+def seventh_order_taper(r: torch.Tensor, r_on: float, r_cut: float) -> torch.Tensor:
+    """Compact taper with zero first/second/third derivatives at endpoints.
+
+    The transition uses the seventh-order smootherstep polynomial
+    S(x)=35x^4-84x^5+70x^6-20x^7, then returns 1-S(x).
+    """
+    x = ((r - r_on) / (r_cut - r_on + 1e-8)).clamp(0.0, 1.0)
+    smooth = 35.0 * x.pow(4) - 84.0 * x.pow(5) + 70.0 * x.pow(6) - 20.0 * x.pow(7)
+    tr = 1.0 - smooth
     return torch.where(
         r <= r_on,
         torch.ones_like(r),
@@ -66,6 +74,8 @@ class AuroraTBShell(nn.Module):
         r_on: float = 4.0,
         r_cut: float = 6.0,
         kT: float = 0.1,
+        dos_sigma_ev: float = 0.25,
+        dense_warn_n: int = 512,
         dtype=torch.float32,
         device=None,
     ):
@@ -82,18 +92,29 @@ class AuroraTBShell(nn.Module):
         self.r_on = float(r_on)
         self.r_cut = float(r_cut)
         self.kT = float(kT)
+        self.dos_sigma_ev = float(dos_sigma_ev)
+        self.dense_warn_n = int(dense_warn_n)
+        self._dense_warned = False
         self.weights = nn.Parameter(torch.zeros((len(self.feature_names),), **kwargs))
         self.bias = nn.Parameter(torch.zeros((), **kwargs))
 
     def build_hamiltonian(self, R: torch.Tensor) -> torch.Tensor:
         pos = R.double()
         n = pos.shape[0]
+        if n > self.dense_warn_n and not self._dense_warned:
+            warnings.warn(
+                f"AuroraTBShell is using dense diagonalization for n={n}; "
+                "this is intended for diagnostic clusters, not production-scale 2D metals.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self._dense_warned = True
         diff = pos[:, None, :] - pos[None, :, :]
         dist = diff.pow(2).sum(dim=-1).add(1e-12).sqrt()
         off_mask = 1.0 - torch.eye(n, dtype=torch.float64, device=R.device)
 
         r_ref = self.r_ref.double()
-        fc = cosine_cutoff(dist, self.r_on, self.r_cut).double()
+        fc = seventh_order_taper(dist, self.r_on, self.r_cut).double()
         hopping = self.t0.double() * torch.exp(-self.beta.double() * (dist - r_ref)) * fc * off_mask
         env = (
             self.lambda_env.double()
@@ -135,19 +156,27 @@ class AuroraTBShell(nn.Module):
         return occ, mu
 
     def band_energy(self, H: torch.Tensor, n_electrons: int) -> Dict[str, torch.Tensor | float]:
-        evals = torch.linalg.eigh(0.5 * (H + H.T))[0]
+        evals, evecs = torch.linalg.eigh(0.5 * (H + H.T))
         occ, mu = self.occupations(evals, n_electrons)
         e_band = (occ * evals).sum()
         n_levels = evals.shape[0]
         homo_idx = max(0, math.ceil(max(n_electrons, 1) / 2) - 1)
         lumo_idx = min(n_levels - 1, math.ceil(max(n_electrons, 1) / 2))
         gap = evals[lumo_idx] - evals[homo_idx]
+        frontier = evecs[:, homo_idx]
+        frontier_ipr = frontier.pow(2).pow(2).sum()
+        mu_t = torch.tensor(float(mu), dtype=evals.dtype, device=evals.device)
+        sigma = max(self.dos_sigma_ev, 1e-8)
+        dos_proxy = torch.exp(-0.5 * ((evals - mu_t) / sigma).pow(2)).sum()
         return {
             "E_band_eV": e_band,
             "eigenvalues": evals,
+            "eigenvectors": evecs,
             "occ": occ,
             "mu_eV": mu,
             "gap_eV": gap,
+            "frontier_ipr": frontier_ipr,
+            "dos_proxy": dos_proxy,
         }
 
     def features(self, R: torch.Tensor, charge: int) -> Tuple[torch.Tensor, Dict[str, float]]:
@@ -186,6 +215,8 @@ class AuroraTBShell(nn.Module):
             "gap_eV": float(gap.detach()),
             "Rg_ang": float(rg.detach()),
             "occ_sum": float(band["occ"].sum().detach()),
+            "frontier_ipr": float(band["frontier_ipr"].detach()),
+            "dos_proxy": float(band["dos_proxy"].detach()),
         }
         return features, info
 

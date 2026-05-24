@@ -20,7 +20,7 @@ if str(SRC) not in sys.path:
 
 from aurora_active_space import initialize_carriers
 from aurora_net import AuroraNet
-from aurora_tb_shell import AuroraTBShell, count_ag_valence_electrons
+from aurora_tb_shell import AuroraTBShell, count_ag_valence_electrons, seventh_order_taper
 
 DEVICE = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
 
@@ -52,11 +52,37 @@ def test_hamiltonian_is_symmetric_and_spectrum_finite():
     assert torch.isfinite(evals).all()
 
 
+def test_seventh_order_taper_vanishes_smoothly_at_cutoff():
+    r = torch.tensor([6.0], device=DEVICE, requires_grad=True)
+    y = seventh_order_taper(r, r_on=4.0, r_cut=6.0).sum()
+    y.backward()
+    assert float(y.detach()) == pytest.approx(0.0, abs=1e-8)
+    assert r.grad is not None
+    assert float(r.grad.abs().detach()) == pytest.approx(0.0, abs=1e-8)
+
+
+def test_hopping_is_dead_at_cutoff():
+    tb = AuroraTBShell(device=DEVICE)
+    R = torch.tensor([[0.0, 0.0, 0.0], [6.0, 0.0, 0.0]], device=DEVICE)
+    H = tb.build_hamiltonian(R)
+    assert float(H[0, 1].abs().detach()) == pytest.approx(0.0, abs=1e-10)
+
+
 def test_ag3_anion_occupations_sum_to_four():
     tb = AuroraTBShell(device=DEVICE)
     H = tb.build_hamiltonian(_ag3())
     band = tb.band_energy(H, n_electrons=4)
     assert abs(float(band["occ"].sum().detach()) - 4.0) < 0.05
+
+
+def test_band_energy_reports_ipr_and_dos_proxy():
+    tb = AuroraTBShell(device=DEVICE)
+    H = tb.build_hamiltonian(_ag3())
+    band = tb.band_energy(H, n_electrons=4)
+    assert "frontier_ipr" in band
+    assert "dos_proxy" in band
+    assert 0.0 < float(band["frontier_ipr"].detach()) <= 1.0
+    assert float(band["dos_proxy"].detach()) > 0.0
 
 
 def test_features_distinguish_same_electron_count_states():
@@ -138,3 +164,9 @@ def test_aurora_net_tb_shell_enabled_contributes_when_weights_nonzero():
     reported = info["breakdown"]["E_tb_shell"]
     assert float(reported.detach()) == pytest.approx(3.0, abs=1e-5)
     assert float((E_enabled - E_disabled - reported).abs().detach()) < 1e-5
+
+
+def test_dense_eigensolver_warning_threshold():
+    tb = AuroraTBShell(device=DEVICE, dense_warn_n=2)
+    with pytest.warns(RuntimeWarning, match="dense diagonalization"):
+        tb.build_hamiltonian(_ag3())
