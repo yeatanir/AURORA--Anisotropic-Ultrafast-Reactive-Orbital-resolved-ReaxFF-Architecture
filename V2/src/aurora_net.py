@@ -158,7 +158,9 @@ class AuroraNet(nn.Module):
                 enable_ne_spline: bool = False,
                 enable_tb_shell: bool = False,
                 enable_tb_charging: bool = False,
-                cluster_charge: Optional[int] = None):
+                cluster_charge: Optional[int] = None,
+                tb_bo_mode: str = "off",
+                tb_qeff_mode: str = "off"):
         """Forward pass with optional energy-channel toggles for ablation studies.
 
         Phase G modules (dcore_pauli, deloc_band, core_barrier) default to False:
@@ -223,7 +225,15 @@ class AuroraNet(nn.Module):
 
         # V2_TB_Shell electron-filling residual — disabled by default.
         q_cluster = self.cluster_charge if cluster_charge is None else int(cluster_charge)
-        tb_shell_info = self.tb_shell(R, charge=q_cluster)
+        bo_for_tb = host_info.get("bo_full", None) if hasattr(host_info, "get") else None
+        tb_shell_info = self.tb_shell(
+            R,
+            charge=q_cluster,
+            bo_full=bo_for_tb,
+            Q_eff=Q_eff,
+            bo_mode=tb_bo_mode,
+            qeff_mode=tb_qeff_mode,
+        )
         tb_charging_info = self.tb_charging(R, charge=q_cluster)
 
         # ── Energy assembly with ablation toggles ─────────────────────────────

@@ -68,6 +68,52 @@ def test_hopping_is_dead_at_cutoff():
     assert float(H[0, 1].abs().detach()) == pytest.approx(0.0, abs=1e-10)
 
 
+def test_bo_detached_mode_blocks_bo_gradients():
+    tb = AuroraTBShell(device=DEVICE)
+    bo_raw = torch.full((3, 3), 0.5, device=DEVICE, requires_grad=True)
+    bo = bo_raw - torch.diag(torch.diag(bo_raw))
+    R = _ag3().clone().requires_grad_(True)
+    H = tb.build_hamiltonian(R, bo_full=bo, bo_mode="detached")
+    E = tb.band_energy(H, n_electrons=3)["E_band_eV"]
+    E.backward()
+    assert R.grad is not None
+    assert bo_raw.grad is None
+
+
+def test_bo_full_mode_allows_bo_gradients():
+    tb = AuroraTBShell(device=DEVICE)
+    bo_raw = torch.full((3, 3), 0.5, device=DEVICE, requires_grad=True)
+    bo = bo_raw - torch.diag(torch.diag(bo_raw))
+    H = tb.build_hamiltonian(_ag3(), bo_full=bo, bo_mode="full")
+    E = tb.band_energy(H, n_electrons=3)["E_band_eV"]
+    E.backward()
+    assert bo_raw.grad is not None
+    assert bo_raw.grad.abs().max().item() > 1e-8
+
+
+def test_qeff_detached_mode_blocks_qeff_gradients():
+    tb = AuroraTBShell(device=DEVICE)
+    with torch.no_grad():
+        tb.lambda_qeff.fill_(0.25)
+    Q = torch.tensor([0.1, -0.2, 0.1], device=DEVICE, requires_grad=True)
+    R = _ag3().clone().requires_grad_(True)
+    H = tb.build_hamiltonian(R, Q_eff=Q, qeff_mode="detached")
+    E = tb.band_energy(H, n_electrons=3)["E_band_eV"]
+    E.backward()
+    assert R.grad is not None
+    assert Q.grad is None
+
+
+def test_bo_mode_changes_spectrum_without_shape_errors():
+    tb = AuroraTBShell(device=DEVICE)
+    bo = torch.zeros(3, 3, device=DEVICE)
+    bo[0, 1] = bo[1, 0] = 1.0
+    H_off = tb.build_hamiltonian(_ag3(), bo_mode="off")
+    H_bo = tb.build_hamiltonian(_ag3(), bo_full=bo, bo_mode="detached")
+    assert H_off.shape == H_bo.shape
+    assert float((H_off - H_bo).abs().max().detach()) > 1e-6
+
+
 def test_ag3_anion_occupations_sum_to_four():
     tb = AuroraTBShell(device=DEVICE)
     H = tb.build_hamiltonian(_ag3())
@@ -164,6 +210,19 @@ def test_aurora_net_tb_shell_enabled_contributes_when_weights_nonzero():
     reported = info["breakdown"]["E_tb_shell"]
     assert float(reported.detach()) == pytest.approx(3.0, abs=1e-5)
     assert float((E_enabled - E_disabled - reported).abs().detach()) < 1e-5
+
+
+def test_aurora_net_accepts_tb_coupling_modes():
+    R = _ag2()
+    elements = ["Ag", "Ag"]
+    init = initialize_carriers(elements, R, mode="metal-explicit", deterministic=True)
+    model = AuroraNet(elements, init, cluster_charge=0).to(DEVICE)
+    with torch.no_grad():
+        model.tb_shell.weights[0] = 1.0
+        E, info = model(R, enable_tb_shell=True, tb_bo_mode="detached", tb_qeff_mode="detached")
+    assert torch.isfinite(E)
+    assert info["tb_shell"]["bo_mode"] == "detached"
+    assert info["tb_shell"]["qeff_mode"] == "detached"
 
 
 def test_dense_eigensolver_warning_threshold():

@@ -76,6 +76,8 @@ class AuroraTBShell(nn.Module):
         kT: float = 0.1,
         dos_sigma_ev: float = 0.25,
         dense_warn_n: int = 512,
+        bo_c: float = 0.05,
+        lambda_qeff: float = 0.0,
         dtype=torch.float32,
         device=None,
     ):
@@ -95,10 +97,39 @@ class AuroraTBShell(nn.Module):
         self.dos_sigma_ev = float(dos_sigma_ev)
         self.dense_warn_n = int(dense_warn_n)
         self._dense_warned = False
+        self.register_buffer("bo_c", torch.tensor(float(bo_c), **kwargs))
+        self.lambda_qeff = nn.Parameter(torch.tensor(float(lambda_qeff), **kwargs))
+        self.lambda_qeff.requires_grad_(False)
         self.weights = nn.Parameter(torch.zeros((len(self.feature_names),), **kwargs))
         self.bias = nn.Parameter(torch.zeros((), **kwargs))
 
-    def build_hamiltonian(self, R: torch.Tensor) -> torch.Tensor:
+    def _prepare_bo(self, bo_full: torch.Tensor | None, mode: str, n: int, device) -> torch.Tensor | None:
+        if mode not in {"off", "detached", "full"}:
+            raise ValueError(f"bo_mode must be off|detached|full, got {mode!r}")
+        if mode == "off" or bo_full is None:
+            return None
+        if bo_full.shape != (n, n):
+            raise ValueError(f"bo_full shape must be {(n, n)}, got {tuple(bo_full.shape)}")
+        bo = bo_full.to(device=device, dtype=torch.float64).clamp(min=0.0)
+        return bo.detach() if mode == "detached" else bo
+
+    def _prepare_qeff(self, Q_eff: torch.Tensor | None, mode: str, n: int, device) -> torch.Tensor | None:
+        if mode not in {"off", "detached"}:
+            raise ValueError(f"qeff_mode must be off|detached, got {mode!r}")
+        if mode == "off" or Q_eff is None:
+            return None
+        if Q_eff.shape != (n,):
+            raise ValueError(f"Q_eff shape must be {(n,)}, got {tuple(Q_eff.shape)}")
+        return Q_eff.to(device=device, dtype=torch.float64).detach()
+
+    def build_hamiltonian(
+        self,
+        R: torch.Tensor,
+        bo_full: torch.Tensor | None = None,
+        Q_eff: torch.Tensor | None = None,
+        bo_mode: str = "off",
+        qeff_mode: str = "off",
+    ) -> torch.Tensor:
         pos = R.double()
         n = pos.shape[0]
         if n > self.dense_warn_n and not self._dense_warned:
@@ -115,13 +146,19 @@ class AuroraTBShell(nn.Module):
 
         r_ref = self.r_ref.double()
         fc = seventh_order_taper(dist, self.r_on, self.r_cut).double()
-        hopping = self.t0.double() * torch.exp(-self.beta.double() * (dist - r_ref)) * fc * off_mask
-        env = (
-            self.lambda_env.double()
-            * torch.exp(-self.eta.double() * (dist - r_ref))
-            * fc
-            * off_mask
-        ).sum(dim=-1)
+        bo = self._prepare_bo(bo_full, bo_mode, n, R.device)
+        if bo is None:
+            topology = off_mask
+        else:
+            topology = (bo / (bo + self.bo_c.double()).clamp(min=1e-12)) * off_mask
+        spatial = torch.exp(-self.beta.double() * (dist - r_ref)) * fc
+        hopping = self.t0.double() * spatial * topology
+
+        env_spatial = torch.exp(-self.eta.double() * (dist - r_ref)) * fc
+        env = (self.lambda_env.double() * env_spatial * topology).sum(dim=-1)
+        q_tb = self._prepare_qeff(Q_eff, qeff_mode, n, R.device)
+        if q_tb is not None:
+            env = env + self.lambda_qeff.double() * q_tb
         diag = self.eps_s.double() + env
         return hopping + torch.diag(diag)
 
@@ -179,14 +216,23 @@ class AuroraTBShell(nn.Module):
             "dos_proxy": dos_proxy,
         }
 
-    def features(self, R: torch.Tensor, charge: int) -> Tuple[torch.Tensor, Dict[str, float]]:
+    def features(
+        self,
+        R: torch.Tensor,
+        charge: int,
+        bo_full: torch.Tensor | None = None,
+        Q_eff: torch.Tensor | None = None,
+        bo_mode: str = "off",
+        qeff_mode: str = "off",
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
         n_atoms = int(R.shape[0])
         n_e = count_ag_valence_electrons(n_atoms, int(charge))
         p_even = float(parity_projector(n_e))
         q = float(charge)
         q_plus = 1.0 if int(charge) == 1 else 0.0
 
-        H = self.build_hamiltonian(R)
+        H = self.build_hamiltonian(R, bo_full=bo_full, Q_eff=Q_eff,
+                                   bo_mode=bo_mode, qeff_mode=qeff_mode)
         band = self.band_energy(H, n_e)
         e_band_kcal = band["E_band_eV"].to(R.dtype) * EV_TO_KCAL
         gap = band["gap_eV"].to(R.dtype)
@@ -217,10 +263,21 @@ class AuroraTBShell(nn.Module):
             "occ_sum": float(band["occ"].sum().detach()),
             "frontier_ipr": float(band["frontier_ipr"].detach()),
             "dos_proxy": float(band["dos_proxy"].detach()),
+            "bo_mode": bo_mode,
+            "qeff_mode": qeff_mode,
         }
         return features, info
 
-    def forward(self, R: torch.Tensor, charge: int = 0) -> Dict[str, torch.Tensor | Dict[str, float]]:
-        features, info = self.features(R, int(charge))
+    def forward(
+        self,
+        R: torch.Tensor,
+        charge: int = 0,
+        bo_full: torch.Tensor | None = None,
+        Q_eff: torch.Tensor | None = None,
+        bo_mode: str = "off",
+        qeff_mode: str = "off",
+    ) -> Dict[str, torch.Tensor | Dict[str, float]]:
+        features, info = self.features(R, int(charge), bo_full=bo_full, Q_eff=Q_eff,
+                                       bo_mode=bo_mode, qeff_mode=qeff_mode)
         energy = self.bias.to(R.device, R.dtype) + (self.weights.to(R.device, R.dtype) * features).sum()
         return {"E_tb_shell": energy, "features": features, "info": info}

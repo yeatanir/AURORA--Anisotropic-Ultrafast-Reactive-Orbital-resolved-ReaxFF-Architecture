@@ -84,6 +84,48 @@ tb_shell(
 4. Keep `Q_eff` detached or historical/EMA. Do not create instantaneous TB/carrier
    SCF feedback without an actual SCF loop.
 
+## Host-Aware TB Coupling Status
+
+Implemented the first guarded host-aware API:
+
+```python
+tb_shell(
+    R,
+    charge,
+    bo_full=None,
+    Q_eff=None,
+    bo_mode="off|detached|full",
+    qeff_mode="off|detached",
+)
+```
+
+Default remains `off`, so previous behavior is unchanged.
+
+Behavior:
+
+- `bo_mode="off"`: original distance-only TB Hamiltonian.
+- `bo_mode="detached"`: BO changes the TB Hamiltonian but gradients do not flow
+  back through BO.
+- `bo_mode="full"`: BO changes the Hamiltonian and BO receives gradients.
+- `qeff_mode="detached"`: Q_eff shifts onsite energies as an external field, but
+  no gradients flow back through Q_eff.
+
+`AuroraNet.forward` now accepts:
+
+```python
+tb_bo_mode="off"
+tb_qeff_mode="off"
+```
+
+and passes `host_info["bo_full"]` plus `Q_eff` into `model.tb_shell`.
+
+Tests verify the gradient gates:
+
+- detached BO blocks BO gradients;
+- full BO permits BO gradients;
+- detached Q_eff blocks Q_eff gradients;
+- `AuroraNet` accepts the coupling modes.
+
 ## Validation Gates
 
 Promote no layer until it passes:
