@@ -77,6 +77,7 @@ class AuroraTBShell(nn.Module):
         dos_sigma_ev: float = 0.25,
         dense_warn_n: int = 512,
         bo_c: float = 0.05,
+        bo_scale: float = 1.0,
         lambda_qeff: float = 0.0,
         dtype=torch.float32,
         device=None,
@@ -98,6 +99,7 @@ class AuroraTBShell(nn.Module):
         self.dense_warn_n = int(dense_warn_n)
         self._dense_warned = False
         self.register_buffer("bo_c", torch.tensor(float(bo_c), **kwargs))
+        self.register_buffer("bo_scale", torch.tensor(float(bo_scale), **kwargs))
         self.lambda_qeff = nn.Parameter(torch.tensor(float(lambda_qeff), **kwargs))
         self.lambda_qeff.requires_grad_(False)
         self.weights = nn.Parameter(torch.zeros((len(self.feature_names),), **kwargs))
@@ -150,7 +152,8 @@ class AuroraTBShell(nn.Module):
         if bo is None:
             topology = off_mask
         else:
-            topology = (bo / (bo + self.bo_c.double()).clamp(min=1e-12)) * off_mask
+            bo_gate = bo / (bo + self.bo_c.double()).clamp(min=1e-12)
+            topology = (1.0 + self.bo_scale.double() * bo_gate) * off_mask
         spatial = torch.exp(-self.beta.double() * (dist - r_ref)) * fc
         hopping = self.t0.double() * spatial * topology
 

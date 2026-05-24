@@ -114,6 +114,14 @@ def test_bo_mode_changes_spectrum_without_shape_errors():
     assert float((H_off - H_bo).abs().max().detach()) > 1e-6
 
 
+def test_zero_bo_does_not_delete_spatial_hopping():
+    tb = AuroraTBShell(device=DEVICE)
+    bo = torch.zeros(3, 3, device=DEVICE)
+    H_off = tb.build_hamiltonian(_ag3(), bo_mode="off")
+    H_bo = tb.build_hamiltonian(_ag3(), bo_full=bo, bo_mode="detached")
+    assert torch.allclose(H_off, H_bo, atol=1e-10)
+
+
 def test_ag3_anion_occupations_sum_to_four():
     tb = AuroraTBShell(device=DEVICE)
     H = tb.build_hamiltonian(_ag3())

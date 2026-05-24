@@ -48,25 +48,38 @@ def _build_states(n_min: int, n_max: int, ckpt: Path, device):
             for p in model.parameters():
                 p.requires_grad_(False)
             with torch.no_grad():
-                base_E, _ = model(R)
-            states[n][q] = {"R": R, "charge": q, "base_E": base_E.detach()}
+                base_E, info = model(R)
+            states[n][q] = {
+                "R": R,
+                "charge": q,
+                "base_E": base_E.detach(),
+                "bo_full": info["host"].get("bo_full", None).detach(),
+                "Q_eff": info.get("Q_eff", None).detach(),
+            }
     return states
 
 
-def _predict_for_n(tb: AuroraTBShell, states_n: dict):
+def _predict_for_n(tb: AuroraTBShell, states_n: dict, tb_bo_mode: str = "off", tb_qeff_mode: str = "off"):
     energies = {}
     for q, state in states_n.items():
-        energies[q] = state["base_E"] + tb(state["R"], charge=q)["E_tb_shell"]
+        energies[q] = state["base_E"] + tb(
+            state["R"],
+            charge=q,
+            bo_full=state.get("bo_full", None),
+            Q_eff=state.get("Q_eff", None),
+            bo_mode=tb_bo_mode,
+            qeff_mode=tb_qeff_mode,
+        )["E_tb_shell"]
     ea = energies[0] - energies[-1]
     ip = energies[+1] - energies[0]
     return ea, ip, energies
 
 
-def _metrics(tb: AuroraTBShell, states: dict):
+def _metrics(tb: AuroraTBShell, states: dict, tb_bo_mode: str = "off", tb_qeff_mode: str = "off"):
     rows = []
     losses = []
     for n, states_n in sorted(states.items()):
-        ea, ip, _ = _predict_for_n(tb, states_n)
+        ea, ip, _ = _predict_for_n(tb, states_n, tb_bo_mode=tb_bo_mode, tb_qeff_mode=tb_qeff_mode)
         ea_ref = torch.tensor(float(ea_kcal(n)), dtype=ea.dtype, device=ea.device)
         ip_ref = torch.tensor(float(ip_kcal(n)), dtype=ip.dtype, device=ip.device)
         ea_err = ea - ea_ref
@@ -114,6 +127,8 @@ def _write_summary(path: Path, before_rows: list[dict], after_rows: list[dict], 
         f"- epochs: {args.epochs}",
         f"- lr: {args.lr}",
         f"- l2: {args.l2}",
+        f"- tb_bo_mode: `{args.tb_bo_mode}`",
+        f"- tb_qeff_mode: `{args.tb_qeff_mode}`",
         "",
         "| Metric | Before | After |",
         "|---|---:|---:|",
@@ -142,6 +157,10 @@ def main():
     ap.add_argument("--epochs", type=int, default=1000)
     ap.add_argument("--lr", type=float, default=5e-2)
     ap.add_argument("--l2", type=float, default=1e-4)
+    ap.add_argument("--tb-bo-mode", choices=("off", "detached", "full"), default="off",
+                    help="Use host ReaxFF bond order in TB hopping. Use detached for frozen-backbone ablations.")
+    ap.add_argument("--tb-qeff-mode", choices=("off", "detached"), default="off",
+                    help="Use detached effective atomic charge in TB onsite shifts.")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -152,20 +171,20 @@ def main():
 
     tb = AuroraTBShell(device=device)
     opt = torch.optim.Adam([tb.weights, tb.bias], lr=args.lr)
-    before_loss, before_rows = _metrics(tb, states)
+    before_loss, before_rows = _metrics(tb, states, tb_bo_mode=args.tb_bo_mode, tb_qeff_mode=args.tb_qeff_mode)
     print(f"V2_TB_Shell trial: initial loss={float(before_loss.detach()):.6f}")
 
     epochs = 1 if args.dry_run else args.epochs
     for epoch in range(1, epochs + 1):
         opt.zero_grad(set_to_none=True)
-        loss, _ = _metrics(tb, states)
+        loss, _ = _metrics(tb, states, tb_bo_mode=args.tb_bo_mode, tb_qeff_mode=args.tb_qeff_mode)
         total = loss + args.l2 * tb.weights.pow(2).mean()
         total.backward()
         opt.step()
         if epoch == 1 or epoch == epochs or epoch % 100 == 0:
             print(f"  epoch {epoch:4d}  loss={float(loss.detach()):.6f}")
 
-    after_loss, after_rows = _metrics(tb, states)
+    after_loss, after_rows = _metrics(tb, states, tb_bo_mode=args.tb_bo_mode, tb_qeff_mode=args.tb_qeff_mode)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     _write_csv(args.out_dir / "before.csv", before_rows)
     _write_csv(args.out_dir / "after.csv", after_rows)

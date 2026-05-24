@@ -126,6 +126,56 @@ Tests verify the gradient gates:
 - detached Q_eff blocks Q_eff gradients;
 - `AuroraNet` accepts the coupling modes.
 
+## Ag2-22 Detached BO Ablation
+
+Run:
+
+```bash
+python training/train_v2_tb_shell_trial.py \
+  --n-min 2 --n-max 22 --epochs 2000 --device cpu \
+  --lr 0.02 --l2 0.0001 \
+  --tb-bo-mode detached \
+  --out-dir runs/v2_tb_shell_bo_detached_ag2_22
+```
+
+Result:
+
+| Model | EA MAE Ag2-6 | IP MAE Ag2-6 | EA MAE Ag7-22 | IP MAE Ag7-22 | EA MAE Ag2-22 | IP MAE Ag2-22 |
+|---|---:|---:|---:|---:|---:|---:|
+| TB shell only | 16.191 | 19.226 | 15.886 | 26.540 | 15.959 | 24.799 |
+| TB + detached BO | 16.207 | 19.234 | 15.886 | 26.500 | 15.963 | 24.770 |
+
+Interpretation:
+
+- Detached BO coupling is not ready to promote into the default Ag residual
+  model. After fixing the topology factor so an all-zero host BO matrix does not
+  delete spatial hopping, the result is essentially identical to shell-only.
+- The current ReaxFF-lite Ag host produces `bo_full` values that are effectively
+  zero for this Ag2-22 diagnostic set. Host BO therefore provides no useful
+  topology signal yet.
+- Raw host BO topology is not the missing large-cluster physics in the current
+  checkpoint. The next improvement should likely come from metallic response
+  features, not stronger BO fitting.
+- Keep BO coupling as an experimental channel until full-gradient force
+  smoothness and NVE checks pass.
+
+Full-gradient Ag2 stretch diagnostic:
+
+```bash
+python analysis/v2_tb_bo_force_smoothness.py \
+  --device cpu \
+  --weights runs/v2_tb_shell_bo_detached_ag2_22/tb_shell_weights.pt \
+  --out-dir runs/v2_tb_bo_force_smoothness
+```
+
+Result:
+
+- max `|F_axial|`: 60.449936 kcal/mol/A
+- max adjacent `|delta F_axial|`: 3.416515 kcal/mol/A
+- `BO01` is reported as 0.0 throughout this Ag2 stretch, confirming that this
+  diagnostic is testing the smooth spatial TB force path, not meaningful
+  host-BO modulation.
+
 ## Validation Gates
 
 Promote no layer until it passes:
